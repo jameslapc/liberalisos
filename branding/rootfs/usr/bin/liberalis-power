@@ -51,6 +51,26 @@ session_set() {  # KEY VALUE
 
 row() { printf '  %-28s %s\n' "$1" "$2"; }
 
+
+# Hotfixes installed under /var/lib/liberalis/hotfix-*/applied (V1.2.6.1+).
+# Test hook: LIBERALIS_HOTFIX_ROOT.
+lp_hotfixes() {
+    local root=${LIBERALIS_HOTFIX_ROOT:-/var/lib/liberalis} d name names=()
+    shopt -s nullglob
+    for d in "$root"/hotfix-*/applied; do
+        [ -f "$d" ] || continue
+        name=$(LC_ALL=C tr -cd "A-Za-z0-9._-" <"$d" | head -c 80)
+        [ -n "$name" ] || name=$(basename "$(dirname "$d")")
+        names+=("$name")
+    done
+    shopt -u nullglob
+    if [ ${#names[@]} -eq 0 ]; then
+        printf none
+        return
+    fi
+    (IFS=,; printf "%s" "${names[*]}")
+}
+
 status() {
     local src mgr prof n_auto=0 n_on=0 f v ifc ps bt
     src=$(lp_source); mgr=$(lp_power_manager)
@@ -98,6 +118,7 @@ status() {
     row "Bluetooth at boot" "$bt"
     row "Baloo pause on battery" "$([ "$(lp_conf_get PAUSE_BALOO 1 "$SESSION_CONF")" = 1 ] && echo on || echo off)"
     row "60 Hz on battery" "$([ "$(lp_conf_get SWITCH_REFRESH 0 "$SESSION_CONF")" = 1 ] && echo on || echo 'off (opt-in: liberalis-power refresh on)')"
+    row "hotfixes" "$(lp_hotfixes)"
     if [ -x "$LIBEXEC/liberalis-dgpu-cutoff" ]; then
         local dg
         dg=$("$LIBEXEC/liberalis-dgpu-cutoff" status 2>/dev/null)

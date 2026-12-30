@@ -22,6 +22,44 @@
 # kernel's PCI hot-plug path are detected and reported as "reboot
 # recommended" (Liberalis Power shows it), and no further GPU step is tried.
 #
+# V1.2.6.3 (G14 shutdown stall, 30 Nov 2026): ExecStop of
+# liberalis-dgpu-cutoff.service wrote dgpu_disable=0 with --no-wake, so the
+# firmware's 20 s wait for the GPU ran out (asus_armoury: Failed to set
+# current_value) and shutdown sat idle for ~18 s. liberalis-dgpu-pre-shutdown.service
+# now persists 0 WITH the root-port wake at the start of shutdown (After= the
+# cutoff unit and asusd, so it stops first; Conflicts=shutdown.target only, not sleep). The late ExecStop is
+# unchanged (--no-wake, no rescan) and is a no-op once the value is already 0.
+# The early path does not start nvidia-powerd or restart cardwired (the
+# shutdown transaction would conflict). If the GPU appears, it waits briefly
+# for the nvidia driver to bind so a probe is not still in flight, then the
+# rest of shutdown tears the GPU down normally. Pass 2 (Xiaowen M-1): the
+# early path still does not call cardwire_back; apply on AC and session-up
+# restore the saved Cardwire mode if MARK is gone, cardwire-mode.prev
+# remains, and dgpu_disable is 0 (never during shutdown, never on battery
+# while a cut is active, never when attr is still 1 with no Liberalis cut).
+# BUILD_ID stays v1.2.6.
+#
+# V1.2.6.4 (G14 black screen after an overnight sleep, 4 Dec 2026): the
+# charger was pulled while the laptop slept with the dGPU on. The kernel
+# thaws userspace before systemd-sleep runs its post hooks, so udev's
+# power_supply change started liberalis-power-source -> apply ~0.7 s before
+# the post hook wrote resumed-at; resumed_recently() read the previous
+# resume's stamp (19 h old) and the cut was not deferred. The machine hung
+# ~1 s after resume and needed a forced power-off (EC/RTC reset). Now the
+# sleep hook also writes $RUN_DIR/sleeping at "pre" and removes it at
+# "post" (after resumed-at), and a battery cut that is due while that
+# marker exists or within RESUME_DELAY of resume is handed to
+# liberalis-dgpu-resume-settle.service (systemctl start --no-block; never
+# restarts a running one). That unit waits without the lock until the
+# system has settled (>= max(15, RESUME_DELAY) s after resume, no sleep
+# starting, asusd/NVIDIA/cardwired units not mid-start/stop and no queued
+# jobs for them, internal panel on; the last two are waived after
+# DGPU_SETTLE_SOFT_MAX s), then re-checks battery under the lock and cuts
+# like apply. It cancels on AC, a new suspend, cutoff off, or shutdown, and
+# hands over to the 3-minute retry after DGPU_SETTLE_MAX awake seconds.
+# Unplug while awake and not near a resume still cuts at once. Shutdown,
+# pre-shutdown, sleep-pre, restore and the AC bring-back are unchanged.
+#
 # V1.2.5 (G14 logs, Nov 2026): boot/restore on AC no longer dies with
 # "want: unbound variable" when no Cardwire mode was saved; a failed
 # dgpu_disable write is read back at once instead of retried (cuts took
@@ -152,6 +190,13 @@
 # tests only: LIBERALIS_DGPU_TEST_POWERD=active|inactive (systemctl stand-in),
 # LIBERALIS_DGPU_TEST_POWERD_ENABLED=0 (nvidia-powerd.service not enabled),
 # LIBERALIS_DGPU_TEST_FAIL_ZERO=1 (the dgpu_disable=0 write fails).
+# V1.2.6.4: $LIBERALIS_POWER_RUN/sleeping (sleep hook, pre..post),
+# LIBERALIS_DGPU_SETTLE_MAX (awake s before handing over to the retry; 180),
+# LIBERALIS_DGPU_SETTLE_SOFT_MAX (s the unit/panel waits may add; 60),
+# LIBERALIS_DGPU_SLEEP_MARK_STALE (awake s before a leftover sleeping marker
+# is ignored; 60), LIBERALIS_DGPU_SETTLE_SLEEP (poll interval; 1, 0 in tests),
+# tests only: LIBERALIS_DGPU_TEST_SETTLE_BUSY (unit states string),
+# LIBERALIS_DGPU_TEST_SETTLE_STEP (script run each poll with the count).
 # Boot watch: $LIBERALIS_DGPU_STATE/dgpu-boot-pending, dgpu-boot-strikes,
 # dgpu-boot-cut-done, dgpu-cutoff-autodisabled; $LIBERALIS_POWER_RUN/session-reached.
 set -uo pipefail
@@ -171,12 +216,18 @@ WATCH_DISABLED="$STATE/dgpu-cutoff-autodisabled"      # reason if auto-disabled
 CW_PREV="$STATE/cardwire-battery-switch.prev"         # Cardwire value before we changed it
 CW_MODE_PREV="$STATE/cardwire-mode.prev"              # Cardwire mode before we set Integrated
 RUN_DIR=${LIBERALIS_POWER_RUN:-/run/liberalis-power}
+# L-1 (pass 3): once-per-boot WARNING marker for a failed cardwire_back.
+# /run/liberalis is tmpfs (cleared by a reboot). Tests set LIBERALIS_RUN.
+LIBERALIS_RUN=${LIBERALIS_RUN:-/run/liberalis}
+CW_BACK_FAIL_MARK="$LIBERALIS_RUN/cardwire-back-failed"
 SESSION_FLAG="$RUN_DIR/session-reached"               # written once the user session is up
 STOPPED="$RUN_DIR/dgpu-stopped-services"
 CW_STOPPED="$STATE/cardwired.stopped-by-cutoff"       # we stopped cardwired to release /dev/nvidia*
 CW_CACHE=""                                           # GetAll cache (status only); see cw_cache_dir
 ROOT_PORT_FILE="$STATE/dgpu-root-port"                # PCI root port above the GPU (saved at cut time)
 RESUMED_AT="$RUN_DIR/resumed-at"                      # epoch seconds, written by the sleep hook after resume
+SLEEPING="$RUN_DIR/sleeping"                          # V1.2.6.4: "epoch pid", sleep hook pre; removed at post
+SETTLE_UNIT=liberalis-dgpu-resume-settle.service       # V1.2.6.4: deferred battery cut after resume
 DEV=${LIBERALIS_DGPU_DEV:-/dev}
 FUSER=${LIBERALIS_DGPU_FUSER:-fuser}
 SETTLE=${LIBERALIS_DGPU_SETTLE:-15}
@@ -224,6 +275,14 @@ sysctl_() {  # systemctl, skipped in tests
     command -v systemctl >/dev/null 2>&1 || return 0
     systemctl "$@"
 }
+system_is_stopping() {  # 0 = reboot/poweroff transaction has started
+    # Tests: LIBERALIS_DGPU_TEST_STOPPING=1 (sysctl_ is a no-op in tests).
+    if [ -n "$TESTING" ]; then
+        [ "${LIBERALIS_DGPU_TEST_STOPPING:-}" = 1 ]
+        return $?
+    fi
+    [ "$(sysctl_ is-system-running 2>/dev/null)" = stopping ]
+}
 
 # Single-instance lock for every path that writes dgpu_disable or stops
 # cardwired (boot, apply from power-source/udev/timer/GUI, restore, shutdown).
@@ -253,7 +312,7 @@ dgpu_lock() {  # [max seconds to wait] [extra seconds while a cut is in the ejec
         fi
         if ! flock -n 9; then
             log "the dGPU cutoff lock is still busy; skipping this run (${CMD:-?})"
-            [ "${CMD:-}" = apply ] && retry_later "another dGPU cutoff run held the lock"
+            case "${CMD:-}" in apply|resume-settle) retry_later "another dGPU cutoff run held the lock" ;; esac
             exit 0
         fi
         log "acquired the dGPU cutoff lock"
@@ -380,12 +439,181 @@ resumed_recently() {  # V1.2.5: the sleep hook wrote resumed-at less than RESUME
     [ "$d" -gt 0 ] 2>/dev/null || return 1
     [ $((now - at)) -ge 0 ] && [ $((now - at)) -lt "$d" ]
 }
+# V1.2.6.4: a charger change while asleep reaches udev before the post
+# hook runs, so "the sleep hook marker is still there" also means "just
+# resumed" (or "about to sleep"): never cut in either case.
+in_sleep_window() { [ -e "$SLEEPING" ]; }
+sleep_token() { head -n 1 "$SLEEPING" 2>/dev/null; }
+resumed_at() { head -n 1 "$RESUMED_AT" 2>/dev/null | tr -cd '0-9'; }
+fresh_resume() { in_sleep_window || resumed_recently; }
+settle_min() { local d; d=$(resume_delay); [ "$d" -ge 15 ] 2>/dev/null || d=15; printf '%s' "$d"; }
 defer_cut_after_resume() {
     # asusd re-applies its settings and the firmware sends GPU events right
     # after resume; a cut at that moment stalled ~16 s per firmware write.
+    # V1.2.6.4: hand the cut to the settle unit (start, never restart: a
+    # running unit may already be inside a cut, and it re-reads the markers
+    # every second anyway). Fall back to the V1.2.5 timer if it is missing.
+    local why="just resumed"
+    in_sleep_window && why="resume not finished yet (sleep hook marker present)"
     log "just resumed: delaying the dGPU cutoff ~$(resume_delay)s so asusd and the firmware settle"
-    remember "waiting: just resumed (cut in ~$(resume_delay)s)"
-    sysctl_ restart --no-block liberalis-dgpu-resume.timer >/dev/null 2>&1 || true
+    log "resume-settle: deferring cut ~$(settle_min)s ($why); $SETTLE_UNIT waits until the system has settled"
+    remember "waiting: just resumed (cut once the system has settled, ~$(settle_min)s)"
+    if ! sysctl_ start --no-block "$SETTLE_UNIT" >/dev/null 2>&1; then
+        log "resume-settle: could not start $SETTLE_UNIT; falling back to liberalis-dgpu-resume.timer (~20 s)"
+        sysctl_ restart --no-block liberalis-dgpu-resume.timer >/dev/null 2>&1 || true
+    fi
+}
+
+settle_conf() {  # <ENV suffix> <power.conf key> <default>: a whole number of seconds
+    local v
+    v=$(printenv "LIBERALIS_DGPU_$1" 2>/dev/null || true)
+    [ -n "$v" ] || v=$(lp_conf_get "$2" "$3")
+    case "$v" in ''|*[!0-9]*) v=$3 ;; esac
+    printf '%s' "$v"
+}
+settle_units_busy() {  # "unit(state) ..." for asusd/NVIDIA/cardwired units mid-transition or with a queued job
+    if [ -n "$TESTING" ]; then printf '%s' "${LIBERALIS_DGPU_TEST_SETTLE_BUSY:-}"; return 0; fi
+    command -v systemctl >/dev/null 2>&1 || return 0
+    local u st out="" jobs
+    for u in asusd.service nvidia-powerd.service nvidia-persistenced.service cardwired.service; do
+        st=$(systemctl show -p ActiveState --value "$u" 2>/dev/null || true)
+        case "$st" in activating|deactivating|reloading|refreshing) out="$out $u($st)" ;; esac
+    done
+    # e.g. asusd stopping nvidia-powerd on battery, or a queued cardwired restart
+    jobs=$(systemctl list-jobs --no-legend --plain 2>/dev/null \
+        | awk '$2 ~ /^(asusd|nvidia-powerd|nvidia-persistenced|cardwired)\.service$/ {printf " %s(job %s)", $2, $3}')
+    out="$out$jobs"
+    printf '%s' "${out# }"
+}
+panel_lit() {  # 0 = an internal panel on a non-NVIDIA card is enabled, or there is no internal panel to wait for
+    local c card found=0
+    for c in "$LP_SYS"/class/drm/card*-eDP-* "$LP_SYS"/class/drm/card*-LVDS-* "$LP_SYS"/class/drm/card*-DSI-*; do
+        [ -e "$c/enabled" ] || continue
+        card=${c##*/}; card=${card%%-*}
+        # Never read connector state on the NVIDIA side here (vendor is a cached sysfs value).
+        [ "$(cat "$LP_SYS/class/drm/$card/device/vendor" 2>/dev/null)" = 0x10de ] && continue
+        found=1
+        [ "$(cat "$c/enabled" 2>/dev/null)" = enabled ] && return 0
+    done
+    [ "$found" = 0 ]
+}
+settle_cancel() {  # 0 (and logged) = stop waiting: AC back, cutoff off, or shutting down
+    if system_is_stopping; then
+        log "resume-settle: cancelled (shutting down)"; remember "resume-settle cancelled: shutting down"; return 0
+    fi
+    if ! enabled; then
+        log "resume-settle: cancelled (cutoff switched off)"; remember "resume-settle cancelled: cutoff off"; return 0
+    fi
+    if lp_on_ac; then
+        log "resume-settle: cancelled (AC back)"; remember "resume-settle cancelled: AC back"; return 0
+    fi
+    return 1
+}
+# V1.2.6.4: liberalis-dgpu-resume-settle.service. Waits WITHOUT the lock,
+# counting awake seconds (a suspend freezes us; realtime would jump), then
+# takes the lock, re-checks everything and cuts like apply.
+resume_settle() {
+    local i=0 max soft stale min poll start_tok tok last_ra ra now age hard soft_why busy
+    local hard_ok_at="" marker_age=0 prev_marker=0 last_msg="" msg="" rc=0
+    max=$(settle_conf SETTLE_MAX DGPU_SETTLE_MAX 180)
+    soft=$(settle_conf SETTLE_SOFT_MAX DGPU_SETTLE_SOFT_MAX 60)
+    stale=$(settle_conf SLEEP_MARK_STALE DGPU_SLEEP_MARK_STALE 60)
+    poll=$(settle_conf SETTLE_SLEEP DGPU_SETTLE_SLEEP 1)
+    min=$(settle_min)
+    # A marker already present now belongs to the resume whose post hook has
+    # not run yet (udev beat it). A marker with any other token is a new suspend.
+    start_tok=$(sleep_token)
+    in_sleep_window && prev_marker=1
+    last_ra=$(resumed_at)
+    log "resume-settle: waiting for the system to settle (>= ${min}s after resume, no sleep starting, asusd/NVIDIA services idle, internal panel on; at most ${max}s)"
+    while :; do
+        if [ -n "$TESTING" ] && [ -n "${LIBERALIS_DGPU_TEST_SETTLE_STEP:-}" ]; then
+            "$LIBERALIS_DGPU_TEST_SETTLE_STEP" "$i" || true
+        fi
+        settle_cancel && return 0
+        if in_sleep_window; then
+            tok=$(sleep_token)
+            if [ "$prev_marker" = 0 ] || [ "$tok" != "$start_tok" ]; then
+                # A new suspend is starting. Never cut now; we are frozen
+                # through the sleep and wait again from the next resume (the
+                # post hook's start of this unit is then a no-op, so we must
+                # not exit and rely on being started again).
+                log "resume-settle: cancelled (suspending); waiting again after the next resume"
+                remember "resume-settle cancelled: suspending (waits again after resume)"
+                start_tok=$tok; prev_marker=1; marker_age=0; hard_ok_at=""; i=0; last_msg=""
+            fi
+            marker_age=$((marker_age + 1))
+            if [ "$marker_age" -gt "$stale" ]; then
+                log "WARNING resume-settle: the sleep marker is still there after ${stale}s awake (did the post-resume hook run?); ignoring it"
+                rm -f "$SLEEPING"
+                prev_marker=0; start_tok=""
+            fi
+        else
+            prev_marker=0; start_tok=""
+        fi
+        ra=$(resumed_at)
+        if [ "$ra" != "$last_ra" ]; then
+            # Expected once: the post hook of this resume wrote it. If no
+            # marker was seen at the last poll, we slept again in between
+            # (frozen before our next poll): start the wait again.
+            [ "$marker_age" = 0 ] && [ "$i" -gt 0 ] && log "resume-settle: the system slept again during the wait; waiting again from the new resume"
+            last_ra=$ra; hard_ok_at=""; marker_age=0
+        fi
+        hard=""
+        if in_sleep_window; then
+            hard="resume not finished yet (sleep hook marker present)"
+        elif [ -n "$ra" ]; then
+            now=$(date +%s); age=$((now - ra))
+            [ "$age" -ge 0 ] || age=$i   # clock stepped backwards: count our own awake seconds
+            [ "$age" -lt "$min" ] && hard="${age}s since resume (need ${min}s)"
+        elif [ "$i" -lt "$min" ]; then
+            hard="${i}s awake (need ${min}s)"
+        fi
+        if [ -z "$hard" ]; then
+            [ -n "$hard_ok_at" ] || hard_ok_at=$i
+            busy=$(settle_units_busy)
+            soft_why=$busy
+            panel_lit || soft_why="${soft_why:+$soft_why, }internal panel not on yet"
+            [ -z "$soft_why" ] && break
+            if [ $((i - hard_ok_at)) -ge "$soft" ]; then
+                log "resume-settle: still waiting on: $soft_why after ${soft}s; cutting anyway (no sleep starting, ${min}s since resume, on battery)"
+                break
+            fi
+            msg="waiting on: $soft_why"
+        else
+            hard_ok_at=""
+            msg="waiting: $hard"
+        fi
+        if [ "$i" -ge "$max" ]; then
+            log "resume-settle: not settled after ${max}s ($msg); handing over to the 3-minute retry"
+            retry_later "the system had not settled ${max}s after resume"
+            return 0
+        fi
+        [ "$msg" != "$last_msg" ] && log "resume-settle: $msg"
+        last_msg=$msg
+        [ "$poll" -gt 0 ] && sleep "$poll"
+        i=$((i + 1))
+    done
+    log "resume-settle: settled after ${i}s of waiting"
+    dgpu_lock 30
+    # Under the lock (sleep-pre takes the same lock before every suspend).
+    settle_cancel && return 0
+    if in_sleep_window; then
+        # A suspend started while we waited for the lock (sleep-pre holds it
+        # first). Hand the cut to the next resume: its post hook runs apply,
+        # which starts this unit again (we exit now, so that start is not a no-op).
+        log "resume-settle: cancelled (suspending); the next resume decides again"
+        remember "resume-settle cancelled: suspending"
+        return 0
+    fi
+    if ! graphical_settled; then
+        defer_cut_until_graphical
+        return 0
+    fi
+    log "resume-settle: cutting now"
+    cut_off || rc=$?
+    watch_cut_done
+    return "$rc"
 }
 
 defer_cut_until_graphical() {
@@ -803,6 +1031,86 @@ restore_write0() {  # [--no-wake]: dgpu_disable=0, waking the root port while th
     fi
     [ -n "$wp" ] && log "root port $(root_port): $(port_rt), power rail $(rail_state)"
     return $rc
+}
+
+# V1.2.6.3: early shutdown persist (liberalis-dgpu-pre-shutdown.service).
+# RUN_DIR is tmpfs, so a stale flag cannot survive a reboot.
+PRE_SHUTDOWN_INFLIGHT="$RUN_DIR/pre-shutdown-inflight"
+pre_shutdown_write_inflight() {  # 0 = a pre-shutdown 0-write may still be in the kernel
+    local pid t
+    [ -e "$PRE_SHUTDOWN_INFLIGHT" ] || return 1
+    pid=$(head -n 1 "$PRE_SHUTDOWN_INFLIGHT" 2>/dev/null || true)
+    if [ -n "$pid" ] && [ -d "$PROC/$pid" ]; then
+        log "shutdown: a pre-shutdown dgpu_disable write is still in the kernel (pid $pid); not starting a second write"
+        return 0
+    fi
+    # L-2: any persistent hot-plug/PM D-state task (even unrelated) skips
+    # the late write; name it so a skipped write is explainable later.
+    t=$(stuck_kernel_tasks | tr '\n' ' ' | sed 's/ $//')
+    if [ -n "$t" ]; then
+        log "shutdown: a kernel task is still in PCI hot-plug or power management ($t); not starting a second dgpu_disable write"
+        return 0
+    fi
+    rm -f "$PRE_SHUTDOWN_INFLIGHT"
+    return 1
+}
+pre_shutdown_wait_driver() {  # <PCI dir>: wait for nvidia to bind; never starts services
+    local gpu=$1 i=0 w=${LIBERALIS_DGPU_PRE_SHUTDOWN_DRIVER_WAIT:-}
+    if [ -z "$w" ]; then if [ -n "$TESTING" ]; then w=0; else w=8; fi; fi
+    if nv_driver_ready "$gpu"; then
+        log "pre-shutdown: NVIDIA driver is already bound at ${gpu##*/} (no service start)"
+        return 0
+    fi
+    while ! nv_driver_ready "$gpu"; do
+        if [ "$i" -ge "$w" ]; then
+            log "pre-shutdown: NVIDIA driver not bound after ${w}s at ${gpu##*/}; going on (no service start, no rescan)"
+            return 0
+        fi
+        sleep 1; i=$((i + 1))
+    done
+    log "pre-shutdown: NVIDIA driver bound at ${gpu##*/} (no service start)"
+    return 0
+}
+persist_zero_early() {  # pre-shutdown only: write 0 WITH wake; no rescan, no nvidia/cardwired start
+    local v wrc gpu
+    v=$(attr_get) || { log "pre-shutdown: no dgpu_disable switch; nothing to do"; return 0; }
+    if [ "$v" = 0 ]; then
+        log "pre-shutdown: dgpu_disable is already 0; nothing to write"
+        rm -f "$MARK"
+        return 0
+    fi
+    if ! wait_asusd; then
+        log "pre-shutdown: asusd is still starting; not writing now (late ExecStop will try)"
+        return 1
+    fi
+    mkdir -p "$RUN_DIR" 2>/dev/null || true
+    printf '%s\n' "$$" >"$PRE_SHUTDOWN_INFLIGHT" 2>/dev/null || true
+    log "pre-shutdown: persisting dgpu_disable=0 with wake"
+    restore_write0; wrc=$?   # WITH wake (no --no-wake)
+    v=$(attr_get)
+    if [ "$v" = 0 ]; then
+        if [ "$wrc" = 0 ]; then
+            log "pre-shutdown: dgpu_disable=0"
+        else
+            log "pre-shutdown: dgpu_disable=0 (write reported an error, value took)"
+        fi
+        rm -f "$MARK"
+        gpu=$(nvidia_gpus | head -n 1)
+        if [ -n "$gpu" ]; then
+            log "pre-shutdown: NVIDIA GPU is back at ${gpu##*/}; waiting briefly for the driver (no service start, no rescan)"
+            pre_shutdown_wait_driver "$gpu"
+        else
+            log "pre-shutdown: GPU not on the bus yet; dgpu_disable=0 is enough for the next boot"
+        fi
+        port_release || true
+        rm -f "$PRE_SHUTDOWN_INFLIGHT"
+        remember "pre-shutdown: dgpu_disable=0"
+        return 0
+    fi
+    log "pre-shutdown: write did not take (now: ${v:-empty}); late ExecStop will try again"
+    port_release || true
+    rm -f "$PRE_SHUTDOWN_INFLIGHT"
+    return 1
 }
 fb_wait_gpu() {  # <seconds>: sets FB_GPU
     local i=0 n=$1
@@ -1628,7 +1936,7 @@ cut_off() {
         tdp_reapply || true
         return 0
     fi
-    if resumed_recently; then
+    if fresh_resume; then   # V1.2.6.4: also while the sleep hook marker is present
         defer_cut_after_resume
         return 0
     fi
@@ -2221,9 +2529,55 @@ cardwire_back() {  # after the GPU is back: re-assert the saved mode (default Hy
         log "Cardwire: back to ${want^}"
         rm -f "$CW_MODE_PREV"
     else
-        log "WARNING Cardwire did not switch back to ${want^}; run: cardwire set $want"
+        # L-1 (pass 3): WARNING once per boot (marker under /run/liberalis),
+        # then info; keep retrying so a later apply can still heal.
+        mkdir -p "$LIBERALIS_RUN" 2>/dev/null || true
+        if [ ! -e "$CW_BACK_FAIL_MARK" ]; then
+            log "WARNING Cardwire did not switch back to ${want^}; run: cardwire set $want"
+            : >"$CW_BACK_FAIL_MARK" 2>/dev/null || true
+        else
+            log "Cardwire did not switch back to ${want^}; run: cardwire set $want"
+        fi
     fi
     enabled && cardwire_quiet quiet
+}
+
+cardwire_back_if_stranded() {  # V1.2.6.3 M-1 (pass 2/3): restore a leftover Cardwire mode
+    # persist_zero_early writes 0 and removes MARK but does not call
+    # cardwire_back (starting cardwired/nvidia-powerd mid-shutdown conflicts
+    # with the shutdown transaction). A later apply on AC, or session-up on
+    # AC, must put Cardwire back. Guards:
+    #   - not while the system is stopping (udev plug-in during shutdown)
+    #   - only on AC (on battery a legitimate cut leaves Integrated + the
+    #     prev file on purpose; cardwire_back would undo the cut's mode)
+    #   - no MARK (if MARK is set, bring_back / cut_off owns the path)
+    #   - dgpu_disable is 0 (S-1: do not restore Hybrid if the firmware
+    #     still has the GPU disabled with no Liberalis cut)
+    #   - the NVIDIA GPU is on the bus (nvidia_gpus; no lspci)
+    #   - cardwire-mode.prev exists and Cardwire is running
+    # cardwire_back is idempotent: it removes the prev file on success, so
+    # a later apply or the 2-pass plug loop cannot keep calling it.
+    # Heal on battery when the cutoff is disabled is deferred to 1.2.7 (L-3).
+    local v gpu
+    system_is_stopping && return 0
+    lp_on_ac || return 0
+    [ -e "$MARK" ] && return 0
+    v=$(attr_get)
+    if [ "$v" != 0 ]; then
+        [ "$v" = 1 ] && log "Cardwire mode left as is: dgpu_disable is 1 with no Liberalis cut"
+        return 0
+    fi
+    gpu=$(nvidia_gpus | head -n 1)
+    if [ -z "$gpu" ]; then
+        log "Cardwire mode left as is: NVIDIA GPU is not on the bus yet"
+        return 0
+    fi
+    [ -r "$CW_MODE_PREV" ] || return 0
+    if ! cw_running; then
+        log "Cardwire mode restore pending: cardwired not running yet"
+        return 0
+    fi
+    cardwire_back
 }
 
 cardwire_settings() {  # status lines: everything the Cardwire GUI shows
@@ -2363,6 +2717,11 @@ case "${1:-status}" in
                     watch_cut_done
                 fi
             fi
+            # V1.2.6.3 M-1: if pre-shutdown already cleared MARK and left
+            # cardwire-mode.prev, restore the mode on AC when attr is 0.
+            # No-op on battery, during shutdown, when MARK is set, or when
+            # dgpu_disable is still 1 with no Liberalis cut (S-1).
+            cardwire_back_if_stranded
             [ "$(lp_on_ac && echo ac || echo battery)" = "$src" ] && break
             [ "$pass" = 1 ] && log "the power source changed during this run (now $(lp_on_ac && echo AC || echo battery)); acting again"
         done
@@ -2398,14 +2757,43 @@ case "${1:-status}" in
         dgpu_lock 20 25
         if [ -e "$MARK" ] || { enabled && [ "$(attr_get)" = 1 ]; }; then
             # Leave the firmware with the GPU on, so the next boot can always use it.
-            # (LIBERALIS_DGPU_TEST_STOPPING=1: tests only, "system is stopping")
-            if { [ -n "$TESTING" ] && [ "${LIBERALIS_DGPU_TEST_STOPPING:-}" = 1 ]; } || [ "$(sysctl_ is-system-running 2>/dev/null)" = stopping ]; then
+            # V1.2.6.3: if the early pre-shutdown write is still in the kernel,
+            # do not start a second one (that would stack two firmware waits).
+            if pre_shutdown_write_inflight; then
+                : # already logged (pid still running, or a named stuck kernel task)
+            elif system_is_stopping; then
+                # Unchanged: --no-wake, no rescan. A no-op if pre-shutdown
+                # already left dgpu_disable=0 (the usual case after 1.2.6.3).
                 bring_back --no-rescan
             else
                 bring_back --auto
             fi
         fi
         exit 0
+        ;;
+    pre-shutdown)
+        # liberalis-dgpu-pre-shutdown.service ExecStop. Only acts when the
+        # system is already stopping, so `systemctl stop` / rollback is a no-op.
+        need_root
+        CMD=pre-shutdown
+        dgpu_lock 20 25
+        if ! system_is_stopping; then
+            log "pre-shutdown: system is not stopping; nothing to do"
+            exit 0
+        fi
+        if [ -e "$MARK" ] || { enabled && [ "$(attr_get)" = 1 ]; }; then
+            persist_zero_early || true
+        else
+            log "pre-shutdown: nothing to persist (cutoff off or dgpu_disable already 0)"
+        fi
+        exit 0
+        ;;
+    resume-settle)
+        # V1.2.6.4: liberalis-dgpu-resume-settle.service (see resume_settle).
+        need_root
+        CMD=resume-settle
+        resume_settle
+        exit $?
         ;;
     sleep-pre)
         need_root
@@ -2489,6 +2877,8 @@ case "${1:-status}" in
                 defer_cut_until_graphical
             fi
         fi
+        # V1.2.6.3 M-1 (pass 2): same leftover-mode heal as apply, on AC only.
+        cardwire_back_if_stranded
         tdp_reapply || true
         exit "$rc"
         ;;
@@ -2498,5 +2888,5 @@ case "${1:-status}" in
         exit 0
         ;;
     -h|--help|help) sed -n '2,113p' "$0" | sed 's/^# \{0,1\}//' ;;
-    *) echo "usage: $0 status|enable|disable|apply|restore|boot|shutdown|sleep-pre|session-reached|session-up|watch-clear" >&2; exit 2 ;;
+    *) echo "usage: $0 status|enable|disable|apply|restore|boot|shutdown|pre-shutdown|resume-settle|sleep-pre|session-reached|session-up|watch-clear" >&2; exit 2 ;;
 esac

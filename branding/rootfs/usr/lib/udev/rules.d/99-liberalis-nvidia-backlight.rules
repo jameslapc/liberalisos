@@ -1,0 +1,25 @@
+# Liberalis 1.2.6.1: hide the phantom NVIDIA backlight from userspace.
+#
+# When the dGPU comes back (plug-in / resume), nvidia-modeset registers
+# /sys/class/backlight/nvidia_0 (nvkms_register_backlight). On the G14
+# GA403WW the internal OLED is driven by the AMD iGPU (amdgpu_bl1 on
+# card1-eDP-1). The NVIDIA GPU's own eDP-2 is disconnected; nvidia_0
+# does not control the panel. PowerDevil can then show 100% while
+# amdgpu_bl1 has been left (or written) at a lower value, so the panel
+# looks dim.
+#
+# NVreg_EnableBacklightHandler is not present in NVIDIA 620.70.06
+# (removed after the 460 era). Do not add it to modprobe.d: an unknown
+# module parameter can prevent nvidia.ko from loading and would break
+# dGPU restore. This rule does not load or unload nvidia, and does not
+# touch the cutoff path.
+#
+# ignore_device keeps the event out of later udev listeners (seat /
+# systemd-backlight / PowerDevil's udev client). The sysfs node itself
+# still exists; only a driver option we do not have could prevent that.
+# The same rule starts a oneshot that snapshots amdgpu_bl* immediately
+# and writes it back if the value dropped after PowerDevil ran.
+# RUN is in this rule so it still runs when ignore_device skips later rules.
+ACTION=="add", SUBSYSTEM=="backlight", KERNEL=="nvidia_*", \
+  OPTIONS+="ignore_device", TAG-="seat", \
+  RUN+="/usr/bin/systemctl start --no-block liberalis-backlight-guard.service"

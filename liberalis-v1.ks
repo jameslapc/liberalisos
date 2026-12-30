@@ -262,6 +262,9 @@ systemctl enable liberalis-power-source.service
 # switched on, the GPU is brought back at boot on AC and at every shutdown;
 # while off it does nothing.
 systemctl enable liberalis-dgpu-cutoff.service
+# V1.2.6.3: persist dgpu_disable=0 early at shutdown (with root-port wake), so a
+# battery shutdown after a cut does not stall ~20 s. No-op unless the system is stopping.
+systemctl enable liberalis-dgpu-pre-shutdown.service
 systemctl --global enable liberalis-power-session.service
 # V1.2.2 "Desktop on Radeon only" ships OFF: /etc/xdg/plasma-workspace/env/
 # liberalis-desktop-radeon.sh does nothing until /etc/liberalis/desktop-radeon

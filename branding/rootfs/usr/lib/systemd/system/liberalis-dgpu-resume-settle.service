@@ -1,0 +1,29 @@
+[Unit]
+Description=Liberalis dGPU battery cutoff: cut once the system has settled after resume
+Documentation=file:///usr/share/doc/liberalis-release/RELEASE-NOTES.md
+# V1.2.6.4 (hotfix 1.2.6.4-resume-settle): started (never restarted) with
+# --no-block by liberalis-dgpu-cutoff when a battery cut is due while the
+# sleep hook marker is present or within RESUME_DELAY of resume. It waits
+# without the cutoff lock until the system has settled (>= max(15,
+# RESUME_DELAY) s after resume, no sleep starting, asusd/NVIDIA/cardwired
+# units idle, internal panel on; bounded), then re-checks battery under the
+# lock and cuts like apply. It cancels itself on AC, a new suspend, cutoff
+# off or shutdown. Not enabled at boot; it only runs when started.
+# Ordered like liberalis-dgpu-retry.service: at shutdown it is stopped
+# before liberalis-dgpu-cutoff.service runs its ExecStop.
+After=asusd.service liberalis-dgpu-cutoff.service
+Wants=asusd.service
+# Skip on a VM or any machine without the ASUS dGPU firmware switch.
+ConditionPathExists=/sys/class/firmware-attributes/asus-armoury/attributes/dgpu_disable
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/liberalis/liberalis-dgpu-cutoff resume-settle
+# Waits at most 180 s awake (job timeouts do not count suspended time),
+# then a 30 s lock wait and the worst-case cut (~4 min; normal under 10 s).
+TimeoutStartSec=480
+# Same as the pre-shutdown unit: while waiting it exits at once on SIGTERM;
+# during a cut the EXIT trap needs at most ~30 s. terminate, not Fedora's
+# abort, so a stuck stop is not turned into a coredump.
+TimeoutStopSec=45
+TimeoutStopFailureMode=terminate

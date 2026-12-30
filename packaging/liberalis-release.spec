@@ -81,6 +81,8 @@ cp -a . %{buildroot}/
 %{_prefix}/lib/tuned/profiles/liberalis-battery/
 %{_prefix}/lib/tuned/profiles/liberalis-ac/
 %{_udevrulesdir}/90-liberalis-power-source.rules
+# V1.2.6.1: hide the phantom NVIDIA backlight
+%{_udevrulesdir}/99-liberalis-nvidia-backlight.rules
 %{_userunitdir}/liberalis-power-session.service
 %{_userpresetdir}/80-liberalis.preset
 %{_prefix}/lib/systemd/system-sleep/liberalis-power-source
