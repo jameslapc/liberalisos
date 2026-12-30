@@ -47,11 +47,27 @@ def _load_wordmark_paths():
 WORDMARK_D, WORDMARK_OS_D, WORDMARK_LIBERALISOS_D = _load_wordmark_paths()
 
 
+def _load_split():
+    path = SRC / "wordmark_paths.py"
+    spec = importlib.util.spec_from_file_location("wordmark_paths_split", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.WORDMARK_LIBERALIS_D, mod.WORDMARK_OS_ONLY_D, mod.OS_DX
+
+
+WORDMARK_LIBERALIS_D, WORDMARK_OS_ONLY_D, OS_DX = _load_split()
+OS_CYAN = CYAN  # "OS" in brand cyan #00C2E0; "LIBERALIS" stays white
+
+
 def wordmark_el(d=None, fill="#FFFFFF"):
-    """Outlined 'LIBERALISOS' wordmark (the current brand)."""
-    if d is None:
-        d = WORDMARK_LIBERALISOS_D
-    return f'<path transform="translate({WORDMARK_X},{WORDMARK_Y})" fill="{fill}" d="{d}"/>'
+    """Outlined 'LIBERALISOS' wordmark: LIBERALIS in white, OS in brand cyan.
+
+    d is accepted for compatibility; the split outlines are always used.
+    A non-white fill (a single-colour variant) colours both parts.
+    """
+    os_fill = OS_CYAN if fill == "#FFFFFF" else fill
+    return (f'<path transform="translate({WORDMARK_X},{WORDMARK_Y})" fill="{fill}" d="{WORDMARK_LIBERALIS_D}"/>'
+            f'<path transform="translate({WORDMARK_X + OS_DX:.2f},{WORDMARK_Y})" fill="{os_fill}" d="{WORDMARK_OS_ONLY_D}"/>')
 
 
 def mark_group(streak_color="#E6E6E6", width=7, slash=MAGENTA):

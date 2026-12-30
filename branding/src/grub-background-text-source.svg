@@ -10,6 +10,6 @@
 <rect x="1250" y="1020" width="520" height="2" rx="1" fill="url(#st)"/>
 <g transform="translate(660,40) scale(0.3)">
  <g transform="translate(60,40) scale(0.5)"><polygon points="644,208 738,208 302,806 208,806" fill="#E0218A"/><g stroke="#E6E6E6" stroke-linecap="round"><line x1="752" y1="236" x2="948" y2="238" stroke-width="12"/><line x1="727" y1="268" x2="914" y2="270" stroke-width="12"/><line x1="702" y1="300" x2="880" y2="302" stroke-width="12"/></g></g>
- <text x="600" y="345" font-family="Exo 2, Orbitron, DejaVu Sans, sans-serif" font-size="130" font-weight="500" letter-spacing="18" fill="#FFFFFF">LIBERALISOS</text>
+ <text x="600" y="345" font-family="Exo 2, Orbitron, DejaVu Sans, sans-serif" font-size="130" font-weight="500" letter-spacing="18" fill="#FFFFFF">LIBERALIS<tspan fill="#00C2E0">OS</tspan></text>
 </g>
 </svg>
