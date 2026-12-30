@@ -1,0 +1,153 @@
+<image>
+	<profiles>
+		<!-- ===== Buildable profiles ===== -->
+		<profile name="KDE-Live" description="LiberalisOS - KDE Plasma live ISO (vanilla, Fedora repos only)">
+			<requires profile="KDE-Desktop"/>
+			<requires profile="LiveInstall"/>
+			<requires profile="Liberalis-Common"/>
+			<requires profile="Liberalis-KDE"/>
+			<requires profile="Liberalis-Vanilla"/>
+		</profile>
+		<profile name="KDE-ASUS-Live" description="LiberalisOS - KDE Plasma live ISO + ASUS tooling (Terra)">
+			<requires profile="KDE-Desktop"/>
+			<requires profile="LiveInstall"/>
+			<requires profile="Liberalis-Common"/>
+			<requires profile="Liberalis-KDE"/>
+			<requires profile="Liberalis-ASUS"/>
+		</profile>
+		<profile name="GNOME-Live" description="LiberalisOS - GNOME live ISO (vanilla, Fedora repos only)">
+			<requires profile="GNOME-Desktop"/>
+			<requires profile="LiveInstall"/>
+			<requires profile="Liberalis-Common"/>
+			<requires profile="Liberalis-GNOME"/>
+			<requires profile="Liberalis-Vanilla"/>
+		</profile>
+		<profile name="GNOME-ASUS-Live" description="LiberalisOS - GNOME live ISO + ASUS tooling (Terra)">
+			<requires profile="GNOME-Desktop"/>
+			<requires profile="LiveInstall"/>
+			<requires profile="Liberalis-Common"/>
+			<requires profile="Liberalis-GNOME"/>
+			<requires profile="Liberalis-ASUS"/>
+		</profile>
+		<!-- ===== Building blocks (not built directly) ===== -->
+		<profile name="Liberalis-Common" description="Liberalis hardware support and branding helpers"/>
+		<profile name="Liberalis-KDE" description="Liberalis KDE release bits"/>
+		<profile name="Liberalis-GNOME" description="Liberalis GNOME release bits"/>
+		<profile name="Liberalis-Vanilla" description="Fedora-only power profile stack (tuned-ppd)"/>
+		<profile name="Liberalis-ASUS" description="asusctl + ROG Control Center from Terra (OGC upstream)"/>
+	</profiles>
+
+	<!-- Fedora release packages (from upstream teams/kde.xml and teams/workstation.xml).
+	     Liberalis identity is layered on top by config.sh (/etc/os-release etc.). -->
+	<packages type="bootstrap" patternType="plusRecommended" profiles="Liberalis-KDE">
+		<package name="fedora-release-kde"/>
+	</packages>
+	<packages type="bootstrap" patternType="plusRecommended" profiles="Liberalis-GNOME">
+		<package name="fedora-release-workstation"/>
+	</packages>
+	<packages type="image" patternType="plusRecommended" profiles="Liberalis-KDE">
+		<package name="plasma-welcome"/> <!-- KDE welcome; plasma-welcome-fedora dropped (Fedora pages), Liberalis intro via intro-customization.desktop -->
+	</packages>
+
+	<!-- Same hardware set as liberalis-v1.ks (all Fedora repos) -->
+	<packages type="image" patternType="plusRecommended" profiles="Liberalis-Common">
+		<package name="linux-firmware"/>
+		<package name="amd-gpu-firmware"/>
+		<package name="amd-ucode-firmware"/>
+		<package name="intel-gpu-firmware"/>
+		<package name="nvidia-gpu-firmware"/>
+		<package name="microcode_ctl"/>
+		<package name="iwlwifi-mvm-firmware"/>
+		<package name="mt7xxx-firmware"/>
+		<package name="realtek-firmware"/>
+		<package name="atheros-firmware"/>
+		<package name="brcmfmac-firmware"/>
+		<package name="alsa-sof-firmware"/>
+		<package name="cirrus-audio-firmware"/> <!-- CS35L41 amps in many ROG laptops -->
+		<package name="fwupd"/>
+		<package name="thermald"/>
+		<package name="upower"/>
+		<package name="powertop"/>
+		<package name="switcheroo-control"/>
+		<package name="bolt"/>
+		<package name="fprintd"/>
+		<package name="fprintd-pam"/>
+		<package name="iio-sensor-proxy"/>
+		<package name="lm_sensors"/>
+		<package name="nvtop"/>
+		<package name="nvme-cli"/>
+		<package name="smartmontools"/>
+		<package name="pciutils"/>
+		<package name="usbutils"/>
+		<package name="dmidecode"/>
+		<package name="anaconda-webui"/>
+		<!-- branding helpers: grub2-mkfont + DejaVu for the GRUB theme -->
+		<package name="grub2-tools-extra"/>
+		<package name="dejavu-sans-fonts"/>
+		<package name="dejavu-sans-mono-fonts"/>
+		<!-- Branding: system-wide fastfetch config + logo in the root overlay -->
+		<package name="fastfetch"/>
+		<!-- CANDIDATES (to decide; Fedora repos):
+		<package name="gamemode"/>
+		<package name="mangohud"/>
+		<package name="gamescope"/>
+		<package name="vulkan-tools"/>
+		<package name="lutris"/>
+		-->
+	</packages>
+
+	<!-- No ABRT: crash reports must not go to Red Hat / Fedora (see ../liberalis-v1.ks) -->
+	<packages type="image">
+		<ignore name="abrt-desktop"/>
+		<ignore name="abrt-cli"/>
+		<ignore name="abrt"/>
+		<ignore name="abrt-gui"/>
+		<ignore name="gnome-abrt"/>
+		<ignore name="libreport-fedora"/>
+		<ignore name="libreport-plugin-ureport"/>
+	</packages>
+
+	<!-- Vanilla: Fedora's default power stack -->
+	<packages type="image" patternType="plusRecommended" profiles="Liberalis-Vanilla">
+		<package name="tuned"/>
+		<package name="tuned-ppd"/>
+		<ignore name="power-profiles-daemon"/>
+	</packages>
+
+	<!-- ASUS: OGC tools packaged by Terra.
+	     Upstream: https://github.com/OpenGamingCollective/asusctl (MPL-2.0).
+	     ROG Control Center ships as asusctl-rog-gui (same source).
+	     Power profiles: asusd owns them. tuned + tuned-ppd stay installed (so
+	     Liberalis Welcome can switch back offline) and are masked in
+	     config-liberalis.sh. power-profiles-daemon is NOT used: asusctl 6.5.0
+	     MANUAL.md says ppd and tuned both race asusd over platform_profile/EPP. -->
+	<packages type="image" patternType="plusRecommended" profiles="Liberalis-ASUS">
+		<package name="terra-release"/>
+		<package name="asusctl"/>
+		<package name="asusctl-rog-gui"/>
+		<package name="tuned"/>
+		<package name="tuned-ppd"/>
+		<ignore name="power-profiles-daemon"/>
+		<!-- OPTIONAL, all from Terra, OGC upstream (verified in terra45 on 2026-11-14):
+		  cardwire / cardwire-gui 0.12.3  - GPU manager, supergfxctl successor (GPL-3.0, EXPERIMENTAL)
+		  ScopeBuddy 1.5.0                - gamescope helper for the desktop (Apache-2.0)
+		  xonedo 0.5.7 (+ akmod-xonedo)   - Xbox One/Series controller driver (GPL-2.0);
+		                                    out-of-tree kmod: needs MOK signing under Secure Boot
+		  plasma-applet-tdp-control 0.2.0 - KDE applet for steamos-manager TDP/profiles (GPL-3.0)
+		  gamescope-session(-steam), steamos-manager - SteamOS-like session; Steam itself
+		                                    is not in Fedora/Terra (RPM Fusion)
+		<package name="cardwire"/>
+		<package name="cardwire-gui"/>
+		<package name="ScopeBuddy"/>
+		<package name="xonedo"/>
+		<package name="akmod-xonedo"/>
+		<package name="plasma-applet-tdp-control"/>
+		-->
+		<!-- NOT default: OGC kernel (github.com/OpenGamingCollective/kernel-packages). Its README
+		     only says it provides "signed OCI images of various kernel package formats"; how to
+		     consume them on a dnf-based Fedora build, and which key signs the kernel for
+		     Secure Boot, is NOT verified yet. Any non-Fedora kernel needs its signing key
+		     enrolled (MOK) or Secure Boot off. Fedora's stock 7.2 kernel already meets
+		     asus-linux.org's 6.19+ recommendation. -->
+	</packages>
+</image>

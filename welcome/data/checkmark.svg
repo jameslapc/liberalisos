@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 18 18">
+  <!-- Black check for use on a magenta #E0218A fill. -->
+  <path d="M3.2 9.3 7.1 13.3 14.8 4.7"
+        fill="none"
+        stroke="#151515"
+        stroke-width="2.4"
+        stroke-linecap="round"
+        stroke-linejoin="round"/>
+</svg>

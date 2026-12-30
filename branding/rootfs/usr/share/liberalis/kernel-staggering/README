@@ -1,0 +1,38 @@
+Liberalis staggered kernels: SHIPPED OFF in V1.1
+================================================
+
+What this is
+------------
+Nobara-style "staggered" kernels: instead of taking every new kernel the day
+Fedora pushes it, Liberalis would hold kernels back in its own repo for a few
+days, run them through a gate (NVIDIA akmod build, ryzen_smu, xonedo, suspend,
+the G14), then release them. Security fixes skip the wait (see the policy in
+docs/kernel-security-fast-track.md in the Liberalis sources).
+
+Status in V1.1
+--------------
+Nothing here is active. Kernels come straight from Fedora updates, exactly
+like stock Fedora 45. There is no Liberalis kernel repo yet: the URL in
+liberalis-kernel.repo.template is a placeholder.
+
+Files
+-----
+  80-liberalis-kernel-staggering.repo   dnf5 override: hides kernel packages
+                                        in Fedora's "fedora" and "updates"
+                                        repos. Inert here; active only when
+                                        copied to /etc/dnf/repos.override.d/
+  liberalis-kernel.repo.template        the future Liberalis kernel repo
+                                        (enabled=0, placeholder URL, TODO)
+
+Turning it on (only once the Liberalis kernel repo exists)
+----------------------------------------------------------
+  1. Put the real URL and key into liberalis-kernel.repo.template, copy it to
+     /etc/yum.repos.d/liberalis-kernel.repo and set enabled=1.
+  2. sudo cp 80-liberalis-kernel-staggering.repo /etc/dnf/repos.override.d/
+  3. liberalis-kernel staggering-status   -> "ON"
+Turning it off: delete those two files. dnf goes back to Fedora's kernels.
+
+If you turn on step 2 WITHOUT a working step 1, you will stop getting kernel
+updates at all. Do not do that.
+
+Check:  liberalis-kernel staggering-status

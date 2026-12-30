@@ -1,0 +1,211 @@
+#!/bin/bash
+# liberalis-desktop-gpu: Liberalis V1.2.4 "Desktop on Radeon only" (opt-in, default OFF).
+#
+# When on, the Plasma desktop (KWin) uses only the AMD Radeon iGPU: at every
+# login KWIN_DRM_DEVICES is set to the iGPU's stable /dev/dri/by-path/...-card
+# node (found again at each login, never a cardN number; the colons are
+# escaped with "\" as KWin requires). KWin then never drives the NVIDIA GPU.
+# Games and apps still use the NVIDIA GPU through PRIME offload ("Launch
+# using discrete GPU", Steam, Cardwire).
+#
+# While it is on, monitors on ports wired to the NVIDIA GPU stay dark. On the
+# 2025 G14 (GA403WW) that is the HDMI port and the right-hand USB-C port; the
+# left-hand USB-C (USB4) port is on the Radeon and keeps working.
+#
+#   liberalis-desktop-gpu status          state, no root needed
+#   liberalis-desktop-gpu on|off          root; takes effect at the next login
+#   liberalis-desktop-gpu resolve         print the KWIN_DRM_DEVICES value (or exit 1)
+#   liberalis-desktop-gpu login           run by the Plasma env script at login: prints the
+#                                         value to use, or nothing (setting ignored)
+#   liberalis-desktop-gpu session-ok      run by autostart once the desktop is up
+#
+# Safety: the value is only used when the Radeon's by-path node exists, the
+# Radeon drives the internal panel (eDP) and the GPU MUX is not in dGPU-only
+# mode. If two logins in a row do not reach the desktop with it, the next
+# login skips it (no KWIN_DRM_DEVICES) until the desktop starts once again.
+# Recovery from a text console (Ctrl+Alt+F3): sudo liberalis-power desktop-radeon off
+#
+# Log: journalctl -t liberalis-desktop-gpu
+#
+# Test hooks: LIBERALIS_POWER_SYSFS, LIBERALIS_POWER_ETC, LIBERALIS_DESKTOP_GPU_DEV
+# (fake /dev), LIBERALIS_DESKTOP_GPU_STATE (per-user state dir),
+# LIBERALIS_DESKTOP_GPU_TEST=1 (no logger, no root check).
+set -uo pipefail
+export LC_ALL=C
+LIB=${LIBERALIS_POWER_LIB:-/usr/libexec/liberalis/liberalis-power-lib.sh}
+# shellcheck source-path=SCRIPTDIR source=liberalis-power-lib.sh
+. "$LIB"
+
+CONF="$LP_ETC/liberalis/desktop-radeon"              # on | off (absent = off)
+DEV=${LIBERALIS_DESKTOP_GPU_DEV:-/dev}
+USTATE=${LIBERALIS_DESKTOP_GPU_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/liberalis}
+PENDING="$USTATE/desktop-radeon-pending"             # logins started, desktop not reached yet
+SKIPPED="$USTATE/desktop-radeon-skipped"             # last login ignored the setting (why)
+MAX_FAILED=2
+TESTING=${LIBERALIS_DESKTOP_GPU_TEST:-}
+TAG=liberalis-desktop-gpu
+
+log() {
+    if [ -z "$TESTING" ] && command -v logger >/dev/null 2>&1; then
+        logger -t "$TAG" -- "$*" 2>/dev/null || true
+    fi
+}
+say() { printf '%s\n' "$*"; log "$*"; }
+
+enabled() { [ "$(head -n 1 "$CONF" 2>/dev/null)" = on ]; }
+
+drm_cards() {  # cardN dirs (no connectors)
+    local c
+    for c in "$LP_SYS"/class/drm/card[0-9]*; do
+        case "${c##*/}" in *-*) continue ;; esac
+        [ -e "$c/device" ] && printf '%s\n' "$c"
+    done
+}
+
+has_edp() { local o; for o in "$LP_SYS/class/drm/${1##*/}"-eDP-*; do [ -e "$o" ] && return 0; done; return 1; }
+
+radeon_card() {  # the AMD card that drives the internal panel (or the only/boot AMD card)
+    local c amd=() edp="" boot=""
+    while IFS= read -r c; do
+        [ -n "$c" ] || continue
+        [ "$(cat "$c/device/vendor" 2>/dev/null)" = 0x1002 ] || continue
+        amd+=("$c")
+        has_edp "$c" && [ -z "$edp" ] && edp=$c
+        [ "$(cat "$c/device/boot_vga" 2>/dev/null)" = 1 ] && [ -z "$boot" ] && boot=$c
+    done < <(drm_cards)
+    if [ -n "$edp" ]; then printf '%s' "$edp"
+    elif [ -n "$boot" ]; then printf '%s' "$boot"
+    elif [ "${#amd[@]}" -eq 1 ]; then printf '%s' "${amd[0]}"
+    else return 1
+    fi
+}
+
+has_nvidia() {
+    local c
+    while IFS= read -r c; do
+        [ "$(cat "$c/device/vendor" 2>/dev/null)" = 0x10de ] && return 0
+    done < <(drm_cards)
+    local d
+    for d in "$LP_SYS"/bus/pci/devices/*; do
+        [ "$(cat "$d/vendor" 2>/dev/null)" = 0x10de ] || continue
+        case "$(cat "$d/class" 2>/dev/null)" in 0x03*) return 0 ;; esac
+    done
+    return 1
+}
+
+# The NVIDIA card may be gone from PCI because the dGPU battery cutoff
+# powered it off. This laptop still has the switch (or our marker).
+nvidia_cut_off() {
+    local p state=${LIBERALIS_DGPU_STATE:-/var/lib/liberalis} etc=${LIBERALIS_POWER_ETC:-/etc}
+    for p in "$LP_SYS"/class/firmware-attributes/*/attributes/dgpu_disable/current_value; do
+        [ -e "$p" ] && [ "$(cat "$p" 2>/dev/null)" = 1 ] && return 0
+    done
+    [ -e "$state/dgpu-cutoff-active" ] && return 0
+    [ "$(head -n 1 "$etc/liberalis/dgpu-cutoff" 2>/dev/null)" = on ] && ! has_nvidia && return 0
+    return 1
+}
+
+mux_mode() {
+    local p
+    for p in "$LP_SYS"/class/firmware-attributes/*/attributes/gpu_mux_mode/current_value \
+             "$LP_SYS/devices/platform/asus-nb-wmi/gpu_mux_mode"; do
+        [ -e "$p" ] && { cat "$p" 2>/dev/null; return 0; }
+    done
+}
+
+# resolve: KWIN_DRM_DEVICES value on stdout, or a reason on stderr + exit 1
+resolve() {
+    local c addr node
+    if [ "$(mux_mode)" = 0 ]; then echo "the GPU MUX is in dGPU-only mode (the panel is on the NVIDIA GPU)" >&2; return 1; fi
+    c=$(radeon_card) || { echo "no AMD Radeon GPU found" >&2; return 1; }
+    addr=$(basename "$(readlink -f "$c/device")")
+    case "$addr" in [0-9a-f][0-9a-f][0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f].[0-7]) ;;
+        *) echo "unexpected PCI address '$addr' for ${c##*/}" >&2; return 1 ;; esac
+    has_edp "$c" || { echo "the Radeon (${addr}) does not drive the internal panel" >&2; return 1; }
+    node="$DEV/dri/by-path/pci-$addr-card"
+    # The by-path node can lag udev at login; wait a few seconds rather than
+    # export a KWIN_DRM_DEVICES path that does not exist (that blacks the screen).
+    if [ ! -e "$node" ] && [ -z "$TESTING" ]; then
+        i=0
+        while [ "$i" -lt 6 ] && [ ! -e "$node" ]; do sleep 0.5; i=$((i + 1)); done
+    fi
+    [ -e "$node" ] || { echo "$node is missing" >&2; return 1; }
+    if [ -z "$TESTING" ] && [ ! -c "$node" ]; then echo "$node is not a device node" >&2; return 1; fi
+    # KWin splits KWIN_DRM_DEVICES on ":"; a "\:" stays part of the path.
+    printf '%s' "${node//:/\\:}"
+}
+
+kwin_env_value() {  # KWIN_DRM_DEVICES of this user's running kwin_wayland, or nothing
+    local p
+    p=$(pgrep -u "$(id -u)" -x kwin_wayland 2>/dev/null | head -n 1)
+    [ -n "$p" ] && [ -r "/proc/$p/environ" ] || return 0
+    tr '\0' '\n' <"/proc/$p/environ" | sed -n 's/^KWIN_DRM_DEVICES=//p' | head -n 1
+}
+
+need_root() {
+    if [ -z "$TESTING" ] && [ "$(id -u)" -ne 0 ]; then echo "Run with sudo: sudo liberalis-power desktop-radeon $1" >&2; exit 1; fi
+}
+
+case "${1:-status}" in
+    status)
+        v=$(resolve 2>/dev/null); why=$(resolve 2>&1 >/dev/null)
+        printf 'desktop_radeon=%s\n' "$(enabled && echo on || echo off)"
+        if has_nvidia; then
+            printf 'supported=%s\n' "$([ -n "$v" ] && echo yes || echo no)"
+            printf 'nvidia_currently=%s\n' on
+            printf 'reason=%s\n' "$why"
+        elif nvidia_cut_off && [ -n "$v" ]; then
+            # Still a dual-GPU laptop; the card is just powered off.
+            printf 'supported=yes\n'
+            printf 'nvidia_currently=off\n'
+            printf 'reason=NVIDIA GPU is currently off (dGPU battery cutoff); Desktop on Radeon only stays on\n'
+        else
+            printf 'supported=%s\n' "$([ -n "$v" ] && has_nvidia && echo yes || echo no)"
+            printf 'nvidia_currently=off\n'
+            printf 'reason=%s\n' "$(if [ -n "$v" ] && ! has_nvidia; then echo "no NVIDIA GPU: nothing to keep the desktop away from"; else printf '%s' "$why"; fi)"
+        fi
+        printf 'kwin_value=%s\n' "$v"
+        printf 'this_session=%s\n' "$(kwin_env_value)"
+        printf 'pending_logins=%s\n' "$(cat "$PENDING" 2>/dev/null || echo 0)"
+        printf 'last_skipped=%s\n' "$(cat "$SKIPPED" 2>/dev/null)"
+        ;;
+    resolve) resolve ;;
+    on)
+        need_root on
+        v=$(resolve) || { echo "Desktop on Radeon only cannot be used here." >&2; exit 3; }
+        mkdir -p "$(dirname "$CONF")"; echo on >"$CONF"
+        say "Desktop on Radeon only: ON (KWIN_DRM_DEVICES=$v from the next login)"
+        echo "Log out and back in (or reboot) for it to take effect."
+        echo "Monitors on the NVIDIA-wired ports (G14: HDMI and the right-hand USB-C) stay dark while it is on."
+        ;;
+    off)
+        need_root off
+        mkdir -p "$(dirname "$CONF")"; echo off >"$CONF"
+        say "Desktop on Radeon only: OFF (KWin uses every GPU again from the next login)"
+        ;;
+    login)
+        enabled || exit 0
+        mkdir -p "$USTATE" 2>/dev/null || true
+        n=$(cat "$PENDING" 2>/dev/null | tr -cd '0-9'); n=${n:-0}
+        if [ "$n" -ge "$MAX_FAILED" ]; then
+            printf '%s skipped: the last %s logins with it did not reach the desktop\n' "$(date '+%Y-%m-%d %H:%M')" "$n" >"$SKIPPED" 2>/dev/null
+            log "skipped for this login: the last $n logins with Desktop on Radeon only did not reach the desktop"
+            exit 0
+        fi
+        if ! v=$(resolve 2>"$USTATE/.why"); then
+            printf '%s skipped: %s\n' "$(date '+%Y-%m-%d %H:%M')" "$(cat "$USTATE/.why" 2>/dev/null)" >"$SKIPPED" 2>/dev/null
+            log "skipped for this login: $(cat "$USTATE/.why" 2>/dev/null)"
+            rm -f "$USTATE/.why"
+            exit 0
+        fi
+        rm -f "$USTATE/.why"
+        echo $((n + 1)) >"$PENDING" 2>/dev/null || true
+        log "login: KWIN_DRM_DEVICES=$v"
+        printf '%s' "$v"
+        ;;
+    session-ok)
+        rm -f "$PENDING"
+        ;;
+    -h|--help|help) sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//' ;;
+    *) echo "usage: $0 status|on|off|resolve|login|session-ok" >&2; exit 2 ;;
+esac

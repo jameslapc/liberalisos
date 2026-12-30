@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Liberalis desktop session check
+Comment=Marks the login as good for "Desktop on Radeon only" and the dGPU cutoff boot watch (Liberalis Power)
+Exec=/usr/libexec/liberalis/liberalis-session-up
+OnlyShowIn=KDE;
+NoDisplay=true
+X-KDE-autostart-phase=2

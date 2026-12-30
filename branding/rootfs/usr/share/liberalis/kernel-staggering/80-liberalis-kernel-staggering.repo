@@ -1,0 +1,18 @@
+# Liberalis staggered kernels: dnf5 repo override (INERT as shipped).
+# Active only when copied to /etc/dnf/repos.override.d/ - and only do that
+# once liberalis-kernel.repo (the Liberalis kernel repo) exists and works,
+# or you will stop receiving kernel updates. See README in this directory.
+#
+# Hides the kernel packages from Fedora's base and updates repos so the only
+# source of new kernels is the Liberalis kernel repo. kernel-headers and
+# kernel-tools stay on Fedora (userspace; glibc and friends build against
+# Fedora's headers). Checked with dnf5 5.x on Fedora 45 (2026-11-15): with
+# this file active, `dnf repoquery kernel-core` no longer lists Fedora's.
+[fedora]
+excludepkgs=kernel,kernel-core,kernel-modules,kernel-modules-core,kernel-modules-extra,kernel-modules-internal,kernel-devel,kernel-devel-matched,kernel-uki-virt,kernel-uki-virt-addons
+
+[updates]
+excludepkgs=kernel,kernel-core,kernel-modules,kernel-modules-core,kernel-modules-extra,kernel-modules-internal,kernel-devel,kernel-devel-matched,kernel-uki-virt,kernel-uki-virt-addons
+
+[updates-testing]
+excludepkgs=kernel,kernel-core,kernel-modules,kernel-modules-core,kernel-modules-extra,kernel-modules-internal,kernel-devel,kernel-devel-matched,kernel-uki-virt,kernel-uki-virt-addons

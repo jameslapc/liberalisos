@@ -1,0 +1,53 @@
+# Disk images and build output
+*.iso
+*.img
+*.raw
+*.qcow2
+*.vmdk
+*.ova
+/var/
+/out/
+/build/
+/dist/
+*-iso/
+*-iso-logs/
+liberalis-build/
+build-manifest.txt
+
+# Packages and bundles
+*.rpm
+*.src.rpm
+*.zip
+*.tar
+*.tar.gz
+*.tar.xz
+*.tar.zst
+
+# Generated KIWI parts (made by kiwi/prepare.sh)
+# (kiwi/.gitignore already ignores kiwi/root/ and the generated kiwi/config.sh)
+kiwi/root/
+
+# Keys and secrets (public RPM signing keys that ship with the image are kept)
+*.key
+*.pem
+*.p12
+*.pfx
+id_rsa*
+id_ed25519*
+id_ecdsa*
+*.gpg
+!**/RPM-GPG-KEY-*
+.env
+.env.*
+secrets/
+# sudoers drop-ins
+# (none tracked)
+
+# Python and editor files
+__pycache__/
+*.pyc
+.venv/
+venv/
+*.swp
+*~
+.DS_Store

@@ -1,0 +1,136 @@
+#!/bin/bash
+# liberalis-power-session: Liberalis V1.2 per-user battery/AC tweaks. Runs in
+# the Plasma session as the systemd user service liberalis-power-session
+# (enabled for every user). Watches UPower on the system bus and, when the
+# laptop goes on battery or back on AC:
+#
+#   * Baloo (KDE file indexer): `balooctl6 suspend` on battery, `resume` on AC.
+#     Default ON. Only resumes what it paused itself, so a manual suspend
+#     stays. (Baloo already skips content indexing on battery by itself;
+#     this also stops the file-name indexing and its SSD wake-ups.)
+#   * Internal screen refresh rate: 60 Hz on battery, the highest rate at the
+#     same resolution on AC, with kscreen-doctor. Default OFF (opt-in: a mode
+#     change blanks the panel for a moment, and KDE also remembers the mode).
+#
+# Settings: ~/.config/liberalis/power-session.conf (KEY=value lines)
+#   PAUSE_BALOO=1        1 = pause Baloo on battery (default), 0 = never
+#   SWITCH_REFRESH=0     1 = 60 Hz on battery / max on AC, 0 = leave it (default)
+# Change them with: liberalis-power baloo on|off, liberalis-power refresh on|off
+#
+#   liberalis-power-session            watch (what the user service runs)
+#   liberalis-power-session --once     apply for the current source and exit
+set -uo pipefail
+export LC_ALL=C
+LIB=${LIBERALIS_POWER_LIB:-/usr/libexec/liberalis/liberalis-power-lib.sh}
+# shellcheck source-path=SCRIPTDIR source=liberalis-power-lib.sh
+. "$LIB"
+
+CONF="${XDG_CONFIG_HOME:-$HOME/.config}/liberalis/power-session.conf"
+RUNTIME=${XDG_RUNTIME_DIR:-/tmp}/liberalis-power
+BALOO_MARK="$RUNTIME/baloo-paused-by-liberalis"
+mkdir -p "$RUNTIME" 2>/dev/null || true
+
+log() { printf '%s\n' "$*"; }
+
+baloo_cmd() {
+    if command -v balooctl6 >/dev/null 2>&1; then echo balooctl6
+    elif command -v balooctl >/dev/null 2>&1; then echo balooctl
+    fi
+}
+
+baloo_apply() {  # battery|ac
+    local b status
+    b=$(baloo_cmd)
+    [ -n "$b" ] || return 0
+    if [ "$1" = battery ]; then
+        [ "$(lp_conf_get PAUSE_BALOO 1 "$CONF")" = 1 ] || return 0
+        status=$(timeout 10 "$b" status 2>&1 || true)
+        case "$status" in
+            *"is currently disabled"*|*"not running"*) return 0 ;;   # Baloo off: nothing to pause
+            *uspended*) return 0 ;;                   # already paused (by the user)
+        esac
+        if timeout 10 "$b" suspend >/dev/null 2>&1; then
+            : >"$BALOO_MARK"
+            log "on battery: Baloo file indexing paused"
+        fi
+    elif [ -e "$BALOO_MARK" ]; then
+        timeout 10 "$b" resume >/dev/null 2>&1 && log "on AC: Baloo file indexing resumed"
+        rm -f "$BALOO_MARK"
+    fi
+}
+
+refresh_apply() {  # battery|ac
+    [ "$(lp_conf_get SWITCH_REFRESH 0 "$CONF")" = 1 ] || return 0
+    command -v kscreen-doctor >/dev/null 2>&1 || { log "kscreen-doctor not found; refresh switch skipped"; return 0; }
+    command -v python3 >/dev/null 2>&1 || return 0
+    local json cmd
+    json=$(timeout 15 kscreen-doctor -j 2>/dev/null) || { log "kscreen-doctor -j failed; refresh switch skipped"; return 0; }
+    cmd=$(printf '%s' "$json" | python3 -c '
+import json, sys
+want = sys.argv[1]
+try:
+    data = json.load(sys.stdin)
+except ValueError:
+    sys.exit(0)
+for o in data.get("outputs", []):
+    name = str(o.get("name", ""))
+    if not (o.get("connected") and o.get("enabled")):
+        continue
+    if not name.startswith(("eDP", "LVDS", "DSI")):
+        continue
+    modes = o.get("modes") or []
+    cur = next((m for m in modes if str(m.get("id")) == str(o.get("currentModeId"))), None)
+    if not cur:
+        continue
+    same = [m for m in modes if m.get("size") == cur.get("size")]
+    if want == "battery":
+        near60 = [m for m in same if 59.0 <= float(m.get("refreshRate", 0)) < 61.0]
+        pick = min(near60, key=lambda m: abs(float(m["refreshRate"]) - 60.0)) if near60 else None
+    else:
+        pick = max(same, key=lambda m: float(m.get("refreshRate", 0))) if same else None
+    if pick and str(pick.get("id")) != str(cur.get("id")):
+        print("output.%s.mode.%s" % (name, pick["id"]))
+' "$1" 2>/dev/null)
+    [ -n "$cmd" ] || return 0
+    # shellcheck disable=SC2086
+    if timeout 15 kscreen-doctor $cmd >/dev/null 2>&1; then
+        log "on $1: screen mode set ($cmd)"
+    else
+        log "on $1: kscreen-doctor $cmd failed"
+    fi
+}
+
+apply_all() {
+    baloo_apply "$1"
+    refresh_apply "$1"
+}
+
+LAST=$(lp_source)
+apply_all "$LAST"
+[ "${1:-}" = "--once" ] && exit 0
+
+# Re-check on every UPower property change of the daemon object (OnBattery
+# lives there), and every 60 s in case a signal was missed.
+while true; do
+    if command -v gdbus >/dev/null 2>&1; then
+        while true; do
+            IFS= read -r -t 60 _line
+            rc=$?
+            if [ "$rc" -ne 0 ] && [ "$rc" -le 128 ]; then
+                break   # monitor exited (UPower restarted?): reconnect
+            fi
+            now=$(lp_source)
+            if [ "$now" != "$LAST" ]; then
+                LAST=$now
+                apply_all "$now"
+            fi
+        done < <(gdbus monitor --system --dest org.freedesktop.UPower \
+                    --object-path /org/freedesktop/UPower 2>/dev/null)
+    else
+        sleep 60
+        now=$(lp_source)
+        if [ "$now" != "$LAST" ]; then LAST=$now; apply_all "$now"; fi
+        continue
+    fi
+    sleep 5
+done

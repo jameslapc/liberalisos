@@ -1,0 +1,12 @@
+{
+  "KPlugin": {
+    "Id": "Liberalis-GradientField",
+    "Name": "Liberalis Gradient Field",
+    "Authors": [
+      {
+        "Name": "LiberalisOS project"
+      }
+    ],
+    "License": "CC-BY-SA-4.0"
+  }
+}

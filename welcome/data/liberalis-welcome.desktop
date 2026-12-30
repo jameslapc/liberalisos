@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Liberalis Welcome
+GenericName=Optional setup
+Comment=Install optional LiberalisOS tools from Terra (opt-in)
+Exec=/usr/bin/liberalis-welcome
+Icon=liberalis-logo
+Terminal=false
+Categories=Settings;Qt;
+Keywords=Liberalis;setup;welcome;Terra;ASUS;
+StartupNotify=true

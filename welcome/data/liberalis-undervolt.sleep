@@ -1,0 +1,13 @@
+#!/bin/sh
+# systemd-sleep hook: the SMU forgets Curve Optimizer settings across
+# suspend/hibernate, so re-apply the opt-in undervolt after resume.
+# Does nothing unless `liberalis-undervolt set` was used and it was applied
+# on this boot.
+case "$1" in
+    post)
+        if [ -f /etc/liberalis/undervolt.conf ] && [ -x /usr/bin/liberalis-undervolt ]; then
+            /usr/bin/liberalis-undervolt apply --resume || true
+        fi
+        ;;
+esac
+exit 0

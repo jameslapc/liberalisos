@@ -1,0 +1,24 @@
+#!/bin/bash
+# liberalis-session-up: user autostart once the desktop session is up (V1.2.4).
+# Marks "Desktop on Radeon only" as having reached a good login, and tells
+# the dGPU cutoff boot watch that the session is here so it can clear its
+# pending marker once the cutoff has also finished.
+set -uo pipefail
+export LC_ALL=C
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+GPU=${LIBERALIS_DESKTOP_GPU_CLI:-/usr/libexec/liberalis/liberalis-desktop-gpu}
+CUT=${LIBERALIS_DGPU_CUTOFF_CLI:-/usr/libexec/liberalis/liberalis-dgpu-cutoff}
+[ -x "$GPU" ] && "$GPU" session-ok >/dev/null 2>&1 || true
+# Prefer the cutoff's own helper (writes the /run flag; no root needed).
+if [ -x "$CUT" ]; then
+    "$CUT" session-reached >/dev/null 2>&1 || true
+else
+    run=${LIBERALIS_POWER_RUN:-/run/liberalis-power}
+    if [ -w "$run/session-reached" ] || [ -w "$run" ]; then
+        mkdir -p "$run"
+        date -Iseconds >"$run/session-reached" 2>/dev/null || true
+        chmod a+w "$run/session-reached" 2>/dev/null || true
+    fi
+fi
+exit 0

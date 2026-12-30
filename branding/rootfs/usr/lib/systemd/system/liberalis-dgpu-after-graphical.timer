@@ -1,0 +1,18 @@
+[Unit]
+Description=Liberalis dGPU battery cutoff: 45s after the desktop is up
+Documentation=file:///usr/share/doc/liberalis-release/RELEASE-NOTES.md
+# Armed at graphical.target (and also started from boot/apply if the desktop
+# is not up yet). Gives asusd and the greeter time to settle before any
+# dgpu_disable write. Does nothing while the cutoff is off.
+After=graphical.target asusd.service
+# Skip on a VM or any machine without the ASUS dGPU firmware switch
+# (no errors, no failed units). The files stay installed.
+ConditionPathExists=/sys/class/firmware-attributes/asus-armoury/attributes/dgpu_disable
+
+[Timer]
+OnActiveSec=45s
+AccuracySec=5s
+Unit=liberalis-dgpu-after-graphical.service
+
+[Install]
+WantedBy=graphical.target

@@ -1,0 +1,52 @@
+{
+    // LiberalisOS fastfetch preset: PNG mark via the terminal image protocol.
+    // Usage: fastfetch -c image
+    // Default type is kitty (Kitty, WezTerm, Ghostty, and recent Konsole).
+    // For sixel or iTerm, change "type" below to "sixel" or "iterm", or run
+    //   fastfetch -c image --logo-type sixel
+    // "auto" is NOT used: with a .png path it is treated as a text file.
+    "$schema": "https://github.com/fastfetch-cli/fastfetch/raw/dev/doc/json_schema.json",
+    "logo": {
+        "type": "kitty",
+        "source": "/usr/share/liberalis/fastfetch/logo.png",
+        "width": 26,
+        "height": 16,
+        "padding": {
+            "top": 1,
+            "left": 1,
+            "right": 3
+        }
+    },
+    "display": {
+        "separator": ": ",
+        "brightColor": false,
+        "color": {
+            "keys": "#E0218A",
+            "title": "#E0218A",
+            "separator": "#9A9A9A",
+            "output": "#E6E6E6"
+        },
+        "key": {
+            "width": 16
+        }
+    },
+    "modules": [
+        "title",
+        "separator",
+        { "type": "os",            "key": "OS" },
+        { "type": "host",          "key": "Host" },
+        { "type": "kernel",        "key": "Kernel" },
+        { "type": "uptime",        "key": "Uptime" },
+        { "type": "packages",      "key": "Packages" },
+        { "type": "shell",         "key": "Shell" },
+        { "type": "de",            "key": "DE" },
+        { "type": "wm",            "key": "WM" },
+        { "type": "terminal",      "key": "Terminal" },
+        { "type": "cpu",           "key": "CPU" },
+        { "type": "gpu",           "key": "GPU" },
+        { "type": "memory",        "key": "Memory" },
+        { "type": "disk",          "key": "Disk", "folders": "/" },
+        { "type": "battery",       "key": "Battery" },
+        { "type": "poweradapter",  "key": "Power Adapter" }
+    ]
+}

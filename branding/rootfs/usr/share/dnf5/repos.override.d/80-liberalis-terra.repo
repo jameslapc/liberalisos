@@ -1,0 +1,27 @@
+# Liberalis: prefer RPM Fusion over Terra where both ship the same package.
+#
+# dnf5 distribution repo override (see dnf5.conf(5), "Drop-in repo
+# directories"). It only changes the [terra] repo, and only once terra-release
+# is installed (overrides cannot create repos), which Liberalis Welcome does
+# for the ASUS tools, ScopeBuddy, xonedo, TDP Control and ryzen_smu. It also
+# covers Discover/PackageKit (libdnf5). Terra itself says to put changes in
+# repos.override.d instead of editing terra.repo.
+#
+# Overlaps checked against terra45, rpmfusion free/nonfree 45 (+updates)
+# primary metadata on 2026-11-15. Without this file, the Terra build wins on
+# version (or epoch) for:
+#   steam, steam-arch-transition      Terra 1.0.0.87-5  > RPM Fusion -4
+#   akmod/kmod-intel-ipu6, ipu6-camera-bins(-devel)
+#                                     Terra epoch 1     > RPM Fusion epoch 0
+#   v4l2-relayd                       Terra 20251028    > RPM Fusion 0.2.0
+# The IPU6 webcam stack (laptops) must come from one repo: ipu6-camera-hal
+# exists only in RPM Fusion. The wl and v4l2loopback akmod stacks are pinned
+# too, so a future Terra rebuild cannot split them across repos.
+# Nothing the ASUS tools, Cardwire, ScopeBuddy, xonedo, TDP Control or
+# ryzen_smu need is excluded; Terra-only packages that require these names
+# (gamescope-session-steam, intel-ipu6-drivers, ivsc-firmware,
+# dkms-v4l2loopback) are satisfied by the RPM Fusion builds.
+#
+# To undo, mask this file: sudo touch /etc/dnf/repos.override.d/80-liberalis-terra.repo
+[terra]
+excludepkgs=steam,steam-arch-transition,akmod-intel-ipu6,kmod-intel-ipu6,kmod-intel-ipu6-*,ipu6-camera-bins,ipu6-camera-bins-devel,v4l2-relayd,akmod-wl,kmod-wl,kmod-wl-*,broadcom-wl,akmod-v4l2loopback,kmod-v4l2loopback,kmod-v4l2loopback-*,v4l2loopback

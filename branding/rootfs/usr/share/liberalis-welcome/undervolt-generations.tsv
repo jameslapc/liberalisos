@@ -1,0 +1,35 @@
+# Liberalis CPU undervolt: per-generation table (single source of truth for
+# liberalis-undervolt, liberalis-welcome-helper and liberalis-welcome).
+# A CPU is offered the undervolt only if its (family, model) is listed here.
+#
+# Sources (checked 2026-11-15):
+#  - RyzenAdj 527cacc (the COPR build, ryzenadj-0.18.0^20260220.527cacc):
+#    lib/cpuid.c family/model -> FAM_*; lib/api.c set_coall():
+#    Cezanne/Renoir/Lucienne = SMU MP1 msg 0x55; Rembrandt/Van Gogh/Phoenix/
+#    Hawk Point/Krackan/Strix Point/Strix Halo = MP1 msg 0x4C; Dragon Range/
+#    Fire Range = PSMU msg 0x7. PM table (ryzenadj -i) only on the MP1 0x6
+#    families (request_table_ver_and_size); not on Dragon/Fire Range.
+#  - ryzen_smu d298366 (Terra akmod-ryzen_smu 0.1.7^20260815git.d298366):
+#    smu.c CPUID table. A row needs BOTH RyzenAdj set_coall AND ryzen_smu.
+#  - Encoding: 0x100000 + N (20-bit two's complement), as G-Helper
+#    EncodeCurve / UXTU. Verified by the developer only on Strix Point.
+# Left out on purpose:
+#  - Renoir (23:96), Lucienne (23:104): Zen 2, no Curve Optimizer in hardware.
+#  - Van Gogh (23:144/145): Steam Deck handheld APU, not a laptop.
+#  - Phoenix 2 (25:120) and Strix Point 26:32: RyzenAdj knows them, ryzen_smu
+#    d298366 does not.
+# Columns (tab separated):
+#  key  name  family  models(comma)  tested  mailbox  smu_msg  encoding  readback  laptop_only  examples
+# readback: pm-table = `ryzenadj -i` can read the SMU power table (not the CO
+#   value itself); none = only the SMU's accept/reject of the write.
+# laptop_only: yes = same family/model as a desktop part (Raphael, Granite
+#   Ridge), so it is only offered when the machine has a battery.
+cezanne	Cezanne (Ryzen 5000H/U)	25	80	no	MP1	0x55	co20	pm-table	no	Ryzen 7 5800H, Ryzen 9 5900HX
+rembrandt	Rembrandt (Ryzen 6000 / 7035)	25	64,68	no	MP1	0x4C	co20	pm-table	no	Ryzen 7 6800H, Ryzen 9 6900HS
+phoenix	Phoenix (Ryzen 7040)	25	116	no	MP1	0x4C	co20	pm-table	no	Ryzen 9 7940HS, Ryzen 7 7840U
+hawkpoint	Hawk Point (Ryzen 8040 / Ryzen 200)	25	117	no	MP1	0x4C	co20	pm-table	no	Ryzen 9 8945HS, Ryzen 7 8845HS
+dragonrange	Dragon Range (Ryzen 7045HX)	25	97	no	PSMU	0x7	co20	none	yes	Ryzen 9 7945HX
+strixpoint	Strix Point (Ryzen AI 300)	26	36	yes	MP1	0x4C	co20	pm-table	no	Ryzen AI 9 HX 370, Ryzen AI 9 365
+krackanpoint	Krackan Point (Ryzen AI 5/7 300)	26	96	no	MP1	0x4C	co20	pm-table	no	Ryzen AI 7 350, Ryzen AI 5 340
+strixhalo	Strix Halo (Ryzen AI Max)	26	112	no	MP1	0x4C	co20	pm-table	no	Ryzen AI Max+ 395
+firerange	Fire Range (Ryzen 9000HX)	26	68	no	PSMU	0x7	co20	none	yes	Ryzen 9 9955HX

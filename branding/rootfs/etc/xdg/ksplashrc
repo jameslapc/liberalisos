@@ -1,0 +1,4 @@
+# Liberalis splash for users whose look-and-feel didn't set one.
+[KSplash]
+Engine=KSplashQML
+Theme=org.liberalis.desktop

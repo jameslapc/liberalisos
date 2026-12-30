@@ -1,0 +1,2985 @@
+#!/usr/bin/python3
+"""liberalis-welcome — first-boot opt-in setup for LiberalisOS."""
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import html
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+from pathlib import Path
+
+# Resolve the catalog (installed copy, or the copy next to this script).
+_HERE = Path(__file__).resolve().parent
+for _cand in (
+    Path("/usr/share/liberalis-welcome"),
+    _HERE,
+):
+    if (_cand / "catalog.py").is_file():
+        sys.path.insert(0, str(_cand))
+        break
+
+from catalog import (  # noqa: E402
+    ADDONS,
+    ALLOWED_IDS,
+    AURA,
+    BLUETOOTH,
+    BROWSER_GROUPS,
+    DGPU_CUTOFF,
+    BROWSER_NOTE,
+    BUILD_LABEL,
+    LIBREOFFICE,
+    OGC_KERNEL,
+    POWER_APP,
+    REMOVE_FIREFOX_LABEL,
+    bluetooth_change_id,
+    browser,
+    browser_selection_ids,
+    browsers_in_group,
+    dgpu_firmware_state,
+    normalize_hostname,
+    ogc_unlocked,
+    valid_hostname,
+    NVIDIA_BRANCH_IDS,
+    POWER_IDS,
+    POWER_MANAGER,
+    RPMFUSION_IDS,
+    TERRA_IDS,
+    UNDERVOLT,
+    UNDERVOLT_IDS,
+    default_power_key,
+    steamos_manager_device,
+    undervolt_encode,
+    undervolt_generation,
+    visible_addons,
+)
+
+from liberalis_ui import (  # noqa: E402
+    BG,
+    BORDER,
+    CARD,
+    CYAN,
+    DANGER,
+    FG,
+    MAGENTA,
+    MUTED,
+    PURPLE,
+    WARN,
+    apply_theme,
+    build_stylesheet,
+    data_file,
+    load_logo,
+    logo_paths,
+    muted,
+    qss_image,
+    subtitle,
+    title,
+    wrapped,
+)
+
+from PySide6.QtCore import QProcess, QSize, Qt, QTimer, QUrl
+from PySide6.QtGui import QColor, QDesktopServices, QFont, QIcon, QPalette, QPixmap
+from PySide6.QtWidgets import (
+    QApplication,
+    QButtonGroup,
+    QCheckBox,
+    QDialog,
+    QDialogButtonBox,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMessageBox,
+    QPushButton,
+    QRadioButton,
+    QScrollArea,
+    QSizePolicy,
+    QStackedWidget,
+    QTextEdit,
+    QVBoxLayout,
+    QWidget,
+)
+
+HELPER_DEFAULT = "/usr/libexec/liberalis/liberalis-welcome-helper"
+DONE_FLAG_NAME = "done"
+
+def is_nvidia_id(aid: str) -> bool:
+    return aid == "nvidia" or aid in NVIDIA_BRANCH_IDS
+
+
+def selected_has_nvidia(ids: list[str]) -> bool:
+    return any(is_nvidia_id(i) for i in ids)
+
+
+def is_undervolt_set_id(aid: str) -> bool:
+    return aid in UNDERVOLT_IDS and aid != UNDERVOLT["reset_id"]
+
+
+def selected_needs_akmod_key(ids: list[str]) -> bool:
+    """NVIDIA and ryzen_smu (undervolt) are akmods: Secure Boot needs a MOK."""
+    return any(is_nvidia_id(i) or is_undervolt_set_id(i) for i in ids)
+
+
+def config_dir() -> Path:
+    override = os.environ.get("LIBERALIS_WELCOME_CONFIG_HOME")
+    if override:
+        return Path(override)
+    return Path.home() / ".config" / "liberalis-welcome"
+
+
+def done_flag_path() -> Path:
+    return config_dir() / DONE_FLAG_NAME
+
+
+def write_done_flag(reason: str) -> None:
+    path = done_flag_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"{reason}\n", encoding="utf-8")
+
+
+def is_live_session() -> bool:
+    env = os.environ.get("LIBERALIS_WELCOME_LIVE")
+    if env is not None:
+        return env.lower() not in ("0", "false", "no")
+    try:
+        cmdline = Path("/proc/cmdline").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        cmdline = ""
+    if "rd.live" in cmdline or "root=live:" in cmdline:
+        return True
+    return Path("/run/initramfs/live").exists() or Path("/run/initramfs/livedev").exists()
+
+
+def is_asus() -> bool:
+    env = os.environ.get("LIBERALIS_WELCOME_SYS_VENDOR")
+    if env is not None:
+        return "ASUS" in env.upper()
+    try:
+        return "ASUS" in Path("/sys/class/dmi/id/sys_vendor").read_text().upper()
+    except OSError:
+        return False
+
+
+def dmi_value(key: str) -> str:
+    env = os.environ.get("LIBERALIS_WELCOME_" + key.upper())
+    if env is not None:
+        return env.strip()
+    try:
+        return Path(f"/sys/class/dmi/id/{key}").read_text(errors="replace").strip()
+    except OSError:
+        return ""
+
+
+def handheld_name() -> str | None:
+    """steamos-manager-supported handheld this is, or None (VMs, laptops)."""
+    return steamos_manager_device(
+        dmi_value("sys_vendor"), dmi_value("board_name"), dmi_value("product_name")
+    )
+
+
+def cpu_family_model() -> str:
+    env = os.environ.get("LIBERALIS_WELCOME_CPU")
+    if env is not None:
+        return env.strip()
+    vendor = fam = model = None
+    try:
+        for line in Path("/proc/cpuinfo").read_text(errors="replace").splitlines():
+            key, _, val = line.partition(":")
+            key = key.strip()
+            val = val.strip()
+            if key == "vendor_id" and vendor is None:
+                vendor = val
+            elif key == "cpu family" and fam is None:
+                fam = val
+            elif key == "model" and model is None:
+                model = val
+            if vendor and fam and model:
+                break
+    except OSError:
+        return "unknown"
+    if vendor != "AuthenticAMD":
+        return "other"
+    return f"{fam}:{model}"
+
+
+def cpu_model_name() -> str:
+    env = os.environ.get("LIBERALIS_WELCOME_CPU_NAME")
+    if env is not None:
+        return env
+    try:
+        for line in Path("/proc/cpuinfo").read_text(errors="replace").splitlines():
+            if line.startswith("model name"):
+                return line.partition(":")[2].strip()
+    except OSError:
+        pass
+    return "unknown CPU"
+
+
+def has_battery() -> bool:
+    env = os.environ.get("LIBERALIS_WELCOME_HAS_BATTERY")
+    if env is not None:
+        return env.lower() in ("1", "true", "yes")
+    for d in Path("/sys/class/power_supply").glob("*"):
+        try:
+            if (d / "type").read_text().strip() != "Battery":
+                continue
+            scope = d / "scope"
+            if scope.exists() and scope.read_text().strip() == "Device":
+                continue
+            return True
+        except OSError:
+            continue
+    return False
+
+
+def undervolt_cpu() -> tuple[dict | None, str]:
+    """(generation row, reason-if-not-offered) from undervolt-generations.tsv."""
+    return undervolt_generation(cpu_family_model(), has_battery())
+
+
+def undervolt_offered() -> bool:
+    row, reason = undervolt_cpu()
+    return row is not None and not reason
+
+
+def undervolt_cli() -> str | None:
+    env = os.environ.get("LIBERALIS_WELCOME_UNDERVOLT_CLI")
+    cands = [env] if env else []
+    cands += ["/usr/bin/liberalis-undervolt",
+              str(Path(__file__).resolve().parent / "liberalis-undervolt")]
+    for c in cands:
+        if c and os.access(c, os.X_OK):
+            return c
+    return None
+
+
+def undervolt_live_status() -> dict[str, str]:
+    """`liberalis-undervolt status --machine` (no root needed), or {}."""
+    cli = undervolt_cli()
+    if not cli:
+        return {}
+    env = dict(os.environ)
+    for src, dst in (("LIBERALIS_WELCOME_CPU", "LIBERALIS_UNDERVOLT_CPU"),
+                     ("LIBERALIS_WELCOME_CPU_NAME", "LIBERALIS_UNDERVOLT_CPU_NAME"),
+                     ("LIBERALIS_WELCOME_HAS_BATTERY", "LIBERALIS_UNDERVOLT_HAS_BATTERY"),
+                     ("LIBERALIS_WELCOME_UNDERVOLT_CONF", "LIBERALIS_UNDERVOLT_CONF"),
+                     ("LIBERALIS_WELCOME_UNDERVOLT_RUN_STATE", "LIBERALIS_UNDERVOLT_RUN_STATE")):
+        if src in os.environ and dst not in os.environ:
+            env[dst] = os.environ[src]
+    try:
+        out = subprocess.run([cli, "status", "--machine"], env=env, capture_output=True,
+                             text=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    res: dict[str, str] = {}
+    for line in out.splitlines():
+        k, sep, v = line.partition("=")
+        if sep:
+            res[k] = v
+    return res
+
+
+def undervolt_configured() -> int | None:
+    """Offset from /etc/liberalis/undervolt.conf (world-readable), or None."""
+    path = Path(os.environ.get("LIBERALIS_WELCOME_UNDERVOLT_CONF", UNDERVOLT["conf"]))
+    try:
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if line.startswith("CO_OFFSET="):
+                val = int(line.split("=", 1)[1].strip())
+                if val in tuple(c["offset"] for c in UNDERVOLT["choices"]):
+                    return val
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def undervolt_boot_state() -> str:
+    path = Path(os.environ.get("LIBERALIS_WELCOME_UNDERVOLT_RUN_STATE", UNDERVOLT["run_state"]))
+    try:
+        return path.read_text(encoding="utf-8").strip() or "not applied"
+    except OSError:
+        return "not applied"
+
+
+def asusctl_installed() -> bool:
+    env = os.environ.get("LIBERALIS_WELCOME_ASUSCTL_INSTALLED")
+    if env is not None:
+        return env.lower() in ("1", "true", "yes")
+    return shutil.which("asusctl") is not None or Path("/usr/bin/asusd").exists()
+
+
+def current_power_manager() -> str:
+    """Which daemon owns power profiles now: 'asusctl' or 'tuned-ppd'.
+
+    Order: test override, the helper's state file, then whether tuned-ppd is
+    masked (that is how the ASUS image and power-asusctl hand over to asusd).
+    """
+    env = os.environ.get("LIBERALIS_WELCOME_POWER_MANAGER")
+    if env:
+        return "asusctl" if env.strip().lower() == "asusctl" else "tuned-ppd"
+    state = Path(POWER_MANAGER["state_file"])
+    try:
+        val = state.read_text(encoding="utf-8").strip().splitlines()[0]
+        if val in ("asusctl", "tuned-ppd"):
+            return val
+    except (OSError, IndexError):
+        pass
+    systemctl = shutil.which("systemctl")
+    if systemctl:
+        try:
+            import subprocess
+
+            out = subprocess.run(
+                [systemctl, "is-enabled", "tuned-ppd.service"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            ).stdout.strip()
+            if out == "masked":
+                return "asusctl"
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    return "tuned-ppd"
+
+
+def dgpu_cut_by_liberalis() -> bool:
+    """V1.2.1: the GPU is off right now because the battery cutoff did it."""
+    env = os.environ.get("LIBERALIS_WELCOME_DGPU_CUT_ACTIVE")
+    if env:
+        return env.strip().lower() in ("1", "on", "true", "yes")
+    return Path(DGPU_CUTOFF["active_marker"]).exists()
+
+
+def current_bluetooth_boot() -> bool:
+    """V1.2: is Bluetooth switched on at boot? Test override, then the
+    helper's state file, then BlueZ's [Policy] AutoEnable (default true)."""
+    env = os.environ.get("LIBERALIS_WELCOME_BLUETOOTH_BOOT")
+    if env:
+        return env.strip().lower() in ("1", "on", "true", "yes")
+    try:
+        val = Path(BLUETOOTH["state_file"]).read_text(encoding="utf-8").strip().splitlines()[0]
+        if val in ("on", "off"):
+            return val == "on"
+    except (OSError, IndexError):
+        pass
+    try:
+        section = ""
+        for raw in Path(BLUETOOTH["main_conf"]).read_text(encoding="utf-8").splitlines():
+            line = raw.strip()
+            if line.startswith("[") and line.endswith("]"):
+                section = line
+            elif section == "[Policy]" and line.replace(" ", "").lower() == "autoenable=false":
+                return False
+    except OSError:
+        pass
+    return True
+
+
+def write_user_bluetooth_pref(on: bool) -> None:
+    """Match the user's own KDE Bluetooth login setting to the new choice, so
+    an older per-user "remember"/"enable" cannot override the system default."""
+    if os.environ.get("LIBERALIS_WELCOME_NO_PKEXEC") in ("1", "true", "yes"):
+        return
+    value = "enable" if on else "disable"
+    tool = shutil.which("kwriteconfig6") or shutil.which("kwriteconfig5")
+    try:
+        import subprocess
+
+        if tool:
+            subprocess.run([tool, "--file", "bluedevilglobalrc", "--group", "General",
+                            "--key", "launchState", value], check=False, timeout=10)
+            return
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    # No kwriteconfig: plain INI edit of ~/.config/bluedevilglobalrc.
+    import configparser
+
+    cfg_dir = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    path = cfg_dir / "bluedevilglobalrc"
+    cp = configparser.ConfigParser(interpolation=None, strict=False)
+    cp.optionxform = str
+    try:
+        cp.read(path, encoding="utf-8")
+        if not cp.has_section("General"):
+            cp.add_section("General")
+        cp.set("General", "launchState", value)
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            cp.write(f, space_around_delimiters=False)
+    except (OSError, configparser.Error):
+        pass
+
+
+def pci_display_vendors() -> set[int]:
+    """PCI vendor IDs for display-class devices (class 0x03xxxx)."""
+    env = os.environ.get("LIBERALIS_WELCOME_PCI_VENDORS")
+    if env is not None:
+        out = set()
+        for part in env.replace(",", " ").split():
+            part = part.lower().removeprefix("0x")
+            try:
+                out.add(int(part, 16))
+            except ValueError:
+                continue
+        return out
+    vendors: set[int] = set()
+    root = Path("/sys/bus/pci/devices")
+    if not root.is_dir():
+        return vendors
+    for dev in root.iterdir():
+        try:
+            vendor = int((dev / "vendor").read_text().strip(), 16)
+            cls = int((dev / "class").read_text().strip(), 16)
+        except (OSError, ValueError):
+            continue
+        if (cls >> 16) == 0x03:
+            vendors.add(vendor)
+    return vendors
+
+
+def has_nvidia_gpu() -> bool:
+    if os.environ.get("LIBERALIS_WELCOME_FORCE_NVIDIA", "").lower() in ("1", "true", "yes"):
+        return True
+    return 0x10DE in pci_display_vendors()
+
+
+def root_fstype() -> str:
+    env = os.environ.get("LIBERALIS_WELCOME_ROOT_FSTYPE")
+    if env:
+        return env.strip().lower()
+    try:
+        import subprocess
+
+        out = subprocess.run(
+            ["findmnt", "-no", "FSTYPE", "/"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        return (out.stdout or "").strip().lower()
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def is_root_btrfs() -> bool:
+    return root_fstype() == "btrfs"
+
+
+def secure_boot_state() -> str:
+    env = os.environ.get("LIBERALIS_WELCOME_SECURE_BOOT")
+    if env is not None:
+        el = env.lower()
+        if el in ("1", "true", "yes", "enabled"):
+            return "enabled"
+        if el in ("0", "false", "no", "disabled"):
+            return "disabled"
+        return "unknown"
+    mokutil = shutil.which("mokutil")
+    if not mokutil:
+        return "unknown"
+    try:
+        import subprocess
+
+        out = subprocess.run(
+            [mokutil, "--sb-state"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        ).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return "unknown"
+    low = out.lower()
+    if "enabled" in low:
+        return "enabled"
+    if "disabled" in low:
+        return "disabled"
+    return "unknown"
+
+
+def network_available() -> bool:
+    if os.environ.get("LIBERALIS_WELCOME_OFFLINE", "").lower() in ("1", "true", "yes"):
+        return False
+    for host, port in (
+        ("repos.fyralabs.com", 443),
+        ("download1.rpmfusion.org", 443),
+        ("mirrors.fedoraproject.org", 443),
+    ):
+        try:
+            with socket.create_connection((host, port), timeout=5):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def helper_path() -> str:
+    return os.environ.get("LIBERALIS_WELCOME_HELPER", HELPER_DEFAULT)
+
+
+# ---------------------------------------------------------------------------
+# V1.1: logs, hostname, browsers
+# ---------------------------------------------------------------------------
+_ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07")
+# Lines that mark a real problem in helper / dnf output, in priority order of
+# appearance (the first match in the log wins).
+_ERROR_RE = re.compile(
+    r"^(ERROR(_NETWORK)?\b|RESULT_FAIL\b|Error:|error:|Problem( \d+)?:|Failed to|"
+    r"Cannot |No match for argument|.*\bconflicts with\b)"
+)
+
+
+def clean_log_line(raw: str) -> str:
+    """Strip ANSI colour codes and keep only the last carriage-return frame
+    (dnf progress bars redraw a line with \\r)."""
+    line = raw.rstrip("\r")
+    if "\r" in line:
+        line = line.rsplit("\r", 1)[-1]
+    return _ANSI_RE.sub("", line)
+
+
+def first_error(log: str) -> str | None:
+    for line in log.splitlines():
+        text = line.strip()
+        if text and _ERROR_RE.match(text):
+            for prefix in ("ERROR_NETWORK ", "ERROR ", "RESULT_FAIL "):
+                if text.startswith(prefix):
+                    return text[len(prefix):]
+            return text
+    return None
+
+
+def user_log_dir() -> Path:
+    override = os.environ.get("LIBERALIS_WELCOME_STATE_HOME")
+    base = Path(override) if override else Path(os.environ.get(
+        "XDG_STATE_HOME", str(Path.home() / ".local" / "state"))) / "liberalis-welcome"
+    return base / "logs"
+
+
+def save_user_log(mode: str, text: str) -> Path | None:
+    """Keep the UI's copy of the log (the helper also writes one under
+    /var/log/liberalis-welcome when it runs as root)."""
+    try:
+        d = user_log_dir()
+        d.mkdir(parents=True, exist_ok=True)
+        path = d / f"{mode}-{datetime.datetime.now():%Y%m%d-%H%M%S}.log"
+        path.write_text(text, encoding="utf-8")
+        return path
+    except OSError:
+        return None
+
+
+def current_hostname() -> str:
+    env = os.environ.get("LIBERALIS_WELCOME_HOSTNAME")
+    if env is not None:
+        return env
+    try:
+        name = Path("/etc/hostname").read_text(encoding="utf-8").strip()
+        if name:
+            return name
+    except OSError:
+        pass
+    return socket.gethostname().split(".")[0]
+
+
+def firefox_installed() -> bool:
+    env = os.environ.get("LIBERALIS_WELCOME_FIREFOX_INSTALLED")
+    if env is not None:
+        return env.lower() in ("1", "true", "yes")
+    return shutil.which("firefox") is not None
+
+
+_APP_DIRS = (
+    Path("/usr/share/applications"),
+    Path("/var/lib/flatpak/exports/share/applications"),
+    Path.home() / ".local/share/flatpak/exports/share/applications",
+)
+
+
+def find_desktop_file(candidates) -> str | None:
+    for name in candidates:
+        for d in _APP_DIRS:
+            if (d / name).is_file():
+                return name
+    return None
+
+
+def set_default_browser(browser_id: str) -> str:
+    """Make a freshly installed browser the user's default (runs as the user,
+    no root). Returns a short message for the result page."""
+    b = browser(browser_id)
+    desk = find_desktop_file(b["desktop"])
+    if not desk:
+        return f"Could not find {b['name']}'s menu entry, so the default browser was not changed."
+    try:
+        subprocess.run(["xdg-settings", "set", "default-web-browser", desk],
+                       check=True, timeout=20, capture_output=True)
+        return f"{b['name']} is now your default browser."
+    except (OSError, subprocess.SubprocessError):
+        return (f"Could not set {b['name']} as default automatically; choose it in "
+                "System Settings > Default Applications.")
+
+
+# ---------------------------------------------------------------------------
+# Widgets
+# ---------------------------------------------------------------------------
+
+class AddonCard(QFrame):
+    def __init__(self, addon: dict, parent=None):
+        super().__init__(parent)
+        self.addon = addon
+        self.setObjectName("card")
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Maximum)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(14, 12, 14, 12)
+        layout.setSpacing(4)
+
+        head = QHBoxLayout()
+        self.checkbox = QCheckBox(addon["title"])
+        self.checkbox.setChecked(False)
+        font = self.checkbox.font()
+        font.setBold(True)
+        self.checkbox.setFont(font)
+        head.addWidget(self.checkbox, 1)
+        if addon.get("experimental"):
+            badge = QLabel("EXPERIMENTAL")
+            badge.setObjectName("badge")
+            head.addWidget(badge, 0)
+        layout.addLayout(head)
+
+        desc = QLabel(addon["description"])
+        desc.setWordWrap(True)
+        layout.addWidget(desc)
+
+        license_line = f"License: {addon['license']}"
+        if addon.get("upstream"):
+            license_line += f"  ·  Upstream: {addon['upstream']}"
+        layout.addWidget(muted(license_line))
+
+        self._branch_buttons: dict[str, QRadioButton] = {}
+        branches = addon.get("branches") or []
+        if branches:
+            heading = QLabel("Driver branch (RPM Fusion only):")
+            heading.setObjectName("muted")
+            layout.addWidget(heading)
+            group = QButtonGroup(self)
+            group.setExclusive(True)
+            for i, br in enumerate(branches):
+                rb = QRadioButton(br["label"])
+                if br.get("default"):
+                    rb.setChecked(True)
+                group.addButton(rb, i)
+                self._branch_buttons[br["id"]] = rb
+                layout.addWidget(rb)
+            if self._branch_buttons and not any(
+                rb.isChecked() for rb in self._branch_buttons.values()
+            ):
+                next(iter(self._branch_buttons.values())).setChecked(True)
+        if addon.get("branch_note"):
+            note = QLabel(addon["branch_note"])
+            note.setObjectName("muted")
+            note.setWordWrap(True)
+            layout.addWidget(note)
+        elif addon.get("notes"):
+            notes = QLabel(addon["notes"])
+            notes.setObjectName("muted")
+            notes.setWordWrap(True)
+            layout.addWidget(notes)
+
+    def is_checked(self) -> bool:
+        return self.checkbox.isChecked()
+
+    def set_checked(self, value: bool) -> None:
+        self.checkbox.setChecked(value)
+
+    def selected_install_id(self) -> str:
+        for bid, rb in self._branch_buttons.items():
+            if rb.isChecked():
+                return bid
+        return self.addon["id"]
+
+
+class PowerCard(QFrame):
+    """Radio choice: who owns platform_profile / EPP (asusctl or tuned-ppd)."""
+
+    def __init__(self, default_key: str, current_key: str, parent=None):
+        super().__init__(parent)
+        self.current_key = current_key
+        self.setObjectName("card")
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Maximum)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(14, 12, 14, 12)
+        layout.setSpacing(4)
+
+        head = QLabel(POWER_MANAGER["title"])
+        font = head.font()
+        font.setBold(True)
+        head.setFont(font)
+        layout.addWidget(head)
+        desc = QLabel(POWER_MANAGER["description"])
+        desc.setWordWrap(True)
+        layout.addWidget(desc)
+
+        self.group = QButtonGroup(self)
+        self.group.setExclusive(True)
+        self.buttons: dict[str, QRadioButton] = {}
+        for i, choice in enumerate(POWER_MANAGER["choices"]):
+            rb = QRadioButton(choice["label"])
+            self.group.addButton(rb, i)
+            self.buttons[choice["key"]] = rb
+            layout.addWidget(rb)
+            detail = QLabel(choice["detail"])
+            detail.setObjectName("muted")
+            detail.setWordWrap(True)
+            detail.setContentsMargins(26, 0, 0, 4)
+            layout.addWidget(detail)
+        self.buttons.get(default_key, self.buttons["tuned-ppd"]).setChecked(True)
+
+        self.status = QLabel("")
+        self.status.setObjectName("subtitle")
+        self.status.setWordWrap(True)
+        layout.addWidget(self.status)
+
+    def selected_key(self) -> str:
+        for key, rb in self.buttons.items():
+            if rb.isChecked():
+                return key
+        return "tuned-ppd"
+
+    def set_selected(self, key: str) -> None:
+        if key in self.buttons:
+            self.buttons[key].setChecked(True)
+
+    def selected_install_id(self) -> str:
+        return f"power-{self.selected_key()}"
+
+
+class MokDialog(QDialog):
+    """One-time MOK password. Never logged; only returned to the caller."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Secure Boot MOK password")
+        self.setModal(True)
+        self.setMinimumWidth(480)
+        layout = QVBoxLayout(self)
+        layout.addWidget(title("Set a one-time MOK password"))
+        layout.addWidget(
+            muted(
+                "Secure Boot is enabled. The NVIDIA module will be signed with a "
+                "local akmods key that firmware does not trust yet. After install, "
+                "the next reboot shows a blue MOK Manager screen. Choose Enroll MOK, "
+                "then Continue, then Yes, and enter this same password. It is only "
+                "needed once, at that screen, and is not stored."
+            )
+        )
+        layout.addWidget(QLabel("Password"))
+        self.pw = QLineEdit()
+        self.pw.setEchoMode(QLineEdit.Password)
+        layout.addWidget(self.pw)
+        layout.addWidget(QLabel("Confirm password"))
+        self.pw2 = QLineEdit()
+        self.pw2.setEchoMode(QLineEdit.Password)
+        layout.addWidget(self.pw2)
+        self.err = QLabel("")
+        self.err.setObjectName("error")
+        layout.addWidget(self.err)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(self._accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def _accept(self):
+        if not self.pw.text():
+            self.err.setText("Please enter a password.")
+            return
+        if self.pw.text() != self.pw2.text():
+            self.err.setText("The two passwords do not match.")
+            return
+        self.accept()
+
+    def password(self) -> str:
+        return self.pw.text()
+
+    def wipe(self) -> None:
+        self.pw.clear()
+        self.pw2.clear()
+
+
+class WelcomeWindow(QMainWindow):
+    def __init__(self, args):
+        super().__init__()
+        self.args = args
+        self.cards: dict[str, AddonCard] = {}
+        self.power_card: PowerCard | None = None
+        self.mok_password: str | None = None
+        self._proc: QProcess | None = None
+        self._sent_mok = False
+        self._log_buf = ""
+        self._results_ok: list[str] = []
+        self._results_fail: list[str] = []
+        self._pending_ids: list[str] = []
+        self._cards_built = False
+        self._return_page = None
+        # V1.1
+        self._mode = "install"          # install | upgrade | hostname | verify | wake-dgpu | boot-previous
+        self._partial = ""              # unfinished output line between reads
+        self._helper_logfile: str | None = None
+        self._user_logfile: Path | None = None
+        self._reboot_recommended = False
+        self._after_hostname = None     # page to show after set-hostname
+        self.aura_check: QCheckBox | None = None
+        self.ogc_check: QCheckBox | None = None
+        self.browser_checks: dict[str, QCheckBox] = {}
+
+        self.setWindowTitle("Welcome to LiberalisOS")
+        self.resize(820, 700)
+        self.setMinimumSize(700, 560)
+        pix = load_logo(128)
+        if pix:
+            self.setWindowIcon(QIcon(pix))
+
+        central = QWidget()
+        central.setObjectName("central")
+        self.setCentralWidget(central)
+        root = QVBoxLayout(central)
+        root.setContentsMargins(28, 20, 28, 16)
+        root.setSpacing(12)
+
+        header = QHBoxLayout()
+        logo = QLabel()
+        logo_pix = load_logo(72)
+        if logo_pix:
+            logo.setPixmap(logo_pix)
+        else:
+            logo.setText("Liberalis")
+            logo.setObjectName("subtitle")
+        header.addWidget(logo)
+        header.addStretch(1)
+        root.addLayout(header)
+
+        self.stack = QStackedWidget()
+        root.addWidget(self.stack, 1)
+
+        self.page_welcome = self._build_welcome()
+        self.page_update = self._build_update()
+        self.page_consent = self._build_consent()
+        self.page_basics = self._build_basics()
+        self.page_addons = self._build_addons()
+        self.page_secureboot = self._build_secureboot()
+        self.page_progress = self._build_progress()
+        self.page_result = self._build_result()
+        self.page_undervolt = self._build_undervolt()
+        for page in (
+            self.page_welcome,
+            self.page_update,
+            self.page_consent,
+            self.page_basics,
+            self.page_addons,
+            self.page_secureboot,
+            self.page_progress,
+            self.page_result,
+            self.page_undervolt,
+        ):
+            self.stack.addWidget(page)
+
+        foot = QLabel(f"LiberalisOS  45 (Zephyr)  ·  {BUILD_LABEL}")
+        foot.setObjectName("footer")
+        foot.setAlignment(Qt.AlignRight)
+        root.addWidget(foot)
+
+        if getattr(args, "undervolt", False):
+            self.setWindowTitle("CPU Undervolt — Liberalis")
+            self._open_undervolt(standalone=True)
+        else:
+            self.stack.setCurrentWidget(self.page_welcome)
+
+    # ---- pages ----------------------------------------------------------
+    def _button_row(self, *buttons: QPushButton) -> QWidget:
+        row = QWidget()
+        layout = QHBoxLayout(row)
+        layout.setContentsMargins(0, 8, 0, 0)
+        layout.addWidget(self._later_button())
+        layout.addWidget(self._dont_show_button())
+        layout.addStretch(1)
+        for b in buttons:
+            layout.addWidget(b)
+        return row
+
+    def _later_button(self) -> QPushButton:
+        b = QPushButton("Later")
+        b.setToolTip("Close for now. This window will open again on the next login.")
+        b.clicked.connect(self._on_later)
+        return b
+
+    def _dont_show_button(self) -> QPushButton:
+        b = QPushButton("Don't show again")
+        b.setToolTip("Don't open automatically on login. You can still find Liberalis Welcome in the application menu.")
+        b.clicked.connect(self._on_dont_show)
+        return b
+
+    def _build_welcome(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.addWidget(title("Welcome to LiberalisOS"))
+        layout.addWidget(subtitle("45 (Zephyr)  ·  KDE Plasma"))
+        layout.addSpacing(8)
+        body = QLabel(
+            "This is a short, one-time setup. First you can bring the system up "
+            "to date and name this computer, pick extra web browsers and "
+            "LibreOffice. Then you can install optional hardware "
+            "and gaming tools, patent-encumbered multimedia codecs, Steam, the "
+            "NVIDIA driver, or automatic Btrfs snapshots, on ASUS laptops "
+            "choose which program manages power profiles, and on Ryzen AI 300 "
+            "laptops set an optional CPU undervolt. Nothing extra is "
+            "installed, and no third-party repository is enabled, unless you "
+            "choose it.\n\n"
+            "You can skip this now and open Liberalis Welcome from the "
+            "application menu later."
+        )
+        body.setWordWrap(True)
+        layout.addWidget(body)
+        layout.addStretch(1)
+        cont = QPushButton("Continue")
+        cont.setObjectName("primary")
+        cont.clicked.connect(lambda: self.stack.setCurrentWidget(self.page_update))
+        layout.addWidget(self._button_row(cont))
+        return page
+
+    def _build_consent(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.addWidget(title("Third-party repositories stay off unless you opt in"))
+        layout.addSpacing(8)
+        body = QLabel(
+            "<p>Two third-party repositories can be enabled from this "
+            "window, and only if you select something that needs them:</p>"
+            "<p><b>Terra</b> is run by Fyra Labs "
+            "(<a href='https://terra.fyralabs.com/' style='color:#00C2E0;'>terra.fyralabs.com</a>). "
+            "It packages the Open Gaming Collective tools (asusctl, Cardwire, "
+            "ScopeBuddy, xonedo, and the TDP applet). Liberalis does not ship "
+            "Terra enabled. Checking one of those tools and clicking Apply "
+            "installs the <code>terra-release</code> package, after which "
+            "updates for those tools come from Fyra Labs and are signed with "
+            "Terra's keys.</p>"
+            "<p><b>RPM Fusion</b> "
+            "(<a href='https://rpmfusion.org/' style='color:#00C2E0;'>rpmfusion.org</a>) "
+            "is a community repository of extra packages. The "
+            "<b>Multimedia codecs</b> option and the <b>NVIDIA driver</b> "
+            "option enable RPM Fusion free and nonfree, then follow RPM Fusion's "
+            "official howtos. Some of those codecs are patent-encumbered, so "
+            "they are only installed if you choose them. "
+            "The NVIDIA driver is proprietary. The <b>Steam</b> option also "
+            "enables RPM Fusion (nonfree) and installs Valve's proprietary "
+            "Steam client; it is not on the ISO.</p>"
+            "<p><b>Browser makers' repositories.</b> If you pick Google Chrome, "
+            "Microsoft Edge, Vivaldi, Opera, Brave or Mullvad Browser on the "
+            "next page, that company's own package repository is added (with "
+            "its signing key, checked against a fingerprint shipped with "
+            "Liberalis) so the browser keeps updating. Waterfox, LibreWolf, Zen, "
+            "Floorp and ungoogled-chromium come from <b>Flathub</b>, from "
+            "publishers Flathub has verified.</p>"
+            "<p>If you choose nothing, or click Later / Don't show again, "
+            "all of these stay disabled.</p>"
+        )
+        body.setWordWrap(True)
+        body.setOpenExternalLinks(True)
+        layout.addWidget(body)
+        layout.addStretch(1)
+        back = QPushButton("Back")
+        back.clicked.connect(lambda: self.stack.setCurrentWidget(self.page_update))
+        cont = QPushButton("Continue")
+        cont.setObjectName("primary")
+        cont.clicked.connect(lambda: self.stack.setCurrentWidget(self.page_basics))
+        layout.addWidget(self._button_row(back, cont))
+        return page
+
+    # ---- V1.1: system update ------------------------------------------------
+    def _build_update(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.addWidget(title("Start with the latest updates"))
+        body = QLabel(
+            f"This is Liberalis build {BUILD_LABEL}. Security and bug "
+            "fixes are published every day, so a fresh install should update first. Update now "
+            "runs <code>dnf upgrade --refresh</code> (it asks for your password). "
+            "If automatic snapshots are on, a snapshot is taken first, so you can "
+            "roll back."
+        )
+        body.setWordWrap(True)
+        body.setTextFormat(Qt.RichText)
+        layout.addWidget(body)
+        running = os.environ.get("LIBERALIS_WELCOME_KERNEL") or os.uname().release
+        self.update_kernel = muted(f"Running kernel: {running}")
+        layout.addWidget(self.update_kernel)
+
+        self.update_status = QLabel("")
+        self.update_status.setWordWrap(True)
+        self.update_status.setTextFormat(Qt.RichText)
+        self.update_status.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.update_status.hide()
+        layout.addWidget(self.update_status)
+
+        card = QFrame()
+        card.setObjectName("card")
+        cl = QVBoxLayout(card)
+        cl.setContentsMargins(14, 10, 14, 10)
+        head = QLabel("If an update ever breaks something")
+        f = head.font()
+        f.setBold(True)
+        head.setFont(f)
+        cl.addWidget(head)
+        cl.addWidget(muted(
+            "The boot menu now shows for a few seconds at every start, so you can "
+            "pick an older kernel there. Liberalis keeps the last 4 kernels. Or "
+            "click below: the next boot (only that one) uses the previous kernel, "
+            "and the one after is back to normal. Command line: "
+            "liberalis-kernel list | sudo liberalis-kernel boot-previous --once"
+        ))
+        self.boot_prev_btn = QPushButton("Boot previous kernel once")
+        self.boot_prev_btn.clicked.connect(lambda: self._run_helper(["boot-previous-kernel"], "boot-previous"))
+        brow = QHBoxLayout()
+        brow.addWidget(self.boot_prev_btn)
+        brow.addStretch(1)
+        cl.addLayout(brow)
+        layout.addWidget(card)
+        layout.addStretch(1)
+
+        back = QPushButton("Back")
+        back.clicked.connect(lambda: self.stack.setCurrentWidget(self.page_welcome))
+        self.update_skip = QPushButton("Skip for now")
+        self.update_skip.setToolTip("Continue without updating. You can update later in Discover or with sudo dnf upgrade.")
+        self.update_skip.clicked.connect(lambda: self.stack.setCurrentWidget(self.page_consent))
+        self.reboot_btn = QPushButton("Restart now")
+        self.reboot_btn.setToolTip("Restart into the new kernel. This window opens again after you log in.")
+        self.reboot_btn.clicked.connect(self._on_reboot)
+        self.reboot_btn.hide()
+        self.update_btn = QPushButton("Update now (recommended)")
+        self.update_btn.setObjectName("primary")
+        self.update_btn.clicked.connect(self._on_update_clicked)
+        self.update_log_row = self._log_buttons_row()
+        self.update_log_row.hide()
+        layout.addWidget(self.update_log_row)
+        layout.addWidget(self._button_row(back, self.update_skip, self.reboot_btn, self.update_btn))
+        return page
+
+    def _on_update_clicked(self) -> None:
+        if getattr(self, "_update_done", False):
+            self.stack.setCurrentWidget(self.page_consent)
+            return
+        if not network_available() and not self.args.dry_run:
+            self._set_update_status(False, "No network connection was found. Connect and try again, or skip for now.")
+            return
+        self._run_helper(["upgrade"], "upgrade")
+
+    def _set_update_status(self, ok: bool, text: str) -> None:
+        colour = CYAN if ok else DANGER
+        self.update_status.setText(f"<span style='color:{colour}'>{html.escape(text)}</span>")
+        self.update_status.show()
+
+    def _on_reboot(self) -> None:
+        if self.args.dry_run or self.args.screenshot_dir:
+            return
+        subprocess.Popen(["systemctl", "reboot"])
+
+    def _log_buttons_row(self) -> QWidget:
+        """Copy log / Open log, for whatever helper run finished last."""
+        row = QWidget()
+        rl = QHBoxLayout(row)
+        rl.setContentsMargins(0, 0, 0, 0)
+        lab = muted("")
+        lab.setObjectName("muted")
+        copy_b = QPushButton("Copy log")
+        copy_b.setToolTip("Copy the full log to the clipboard, to paste into a bug report or a message.")
+        copy_b.clicked.connect(self._copy_log)
+        open_b = QPushButton("Open log")
+        open_b.setToolTip("Open the saved log file.")
+        open_b.clicked.connect(self._open_log)
+        rl.addWidget(lab, 1)
+        rl.addWidget(copy_b)
+        rl.addWidget(open_b)
+        row.path_label = lab  # type: ignore[attr-defined]
+        return row
+
+    def _log_path_text(self) -> str:
+        parts = []
+        if self._helper_logfile:
+            parts.append(f"Log: {self._helper_logfile}")
+        if self._user_logfile:
+            parts.append(f"copy: {self._user_logfile}")
+        return "  ·  ".join(parts)
+
+    def _copy_log(self) -> None:
+        QApplication.clipboard().setText(self._log_buf)
+
+    def _open_log(self) -> None:
+        for cand in (self._helper_logfile, self._user_logfile):
+            if cand and Path(cand).is_file() and os.access(cand, os.R_OK):
+                QDesktopServices.openUrl(QUrl.fromLocalFile(str(cand)))
+                return
+
+    # ---- V1.1: basics (hostname, browsers, LibreOffice) --------------------
+    def _build_basics(self) -> QWidget:
+        page = QWidget()
+        outer = QVBoxLayout(page)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.addWidget(title("The basics"))
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        host = QWidget()
+        layout = QVBoxLayout(host)
+        layout.setContentsMargins(0, 4, 8, 4)
+        layout.setSpacing(8)
+
+        # Hostname
+        hcard = QFrame()
+        hcard.setObjectName("card")
+        hl = QVBoxLayout(hcard)
+        hl.setContentsMargins(14, 12, 14, 12)
+        hhead = QLabel("Computer name")
+        f = hhead.font()
+        f.setBold(True)
+        hhead.setFont(f)
+        hl.addWidget(hhead)
+        hl.addWidget(muted("How this computer shows up on your network and in the terminal prompt."))
+        self._orig_hostname = current_hostname()
+        self.hostname_edit = QLineEdit(self._orig_hostname)
+        self.hostname_edit.setMaxLength(63)
+        self.hostname_edit.setPlaceholderText("for example: zephyrus-g14")
+        self.hostname_edit.textChanged.connect(self._sync_hostname)
+        hl.addWidget(self.hostname_edit)
+        self.hostname_hint = muted("")
+        hl.addWidget(self.hostname_hint)
+        layout.addWidget(hcard)
+
+        # Browsers
+        bcard = QFrame()
+        bcard.setObjectName("card")
+        bl = QVBoxLayout(bcard)
+        bl.setContentsMargins(14, 12, 14, 12)
+        bhead = QLabel("Web browsers (optional)")
+        f = bhead.font()
+        f.setBold(True)
+        bhead.setFont(f)
+        bl.addWidget(bhead)
+        bl.addWidget(muted(BROWSER_NOTE + " Leave everything unticked to keep just Firefox."))
+        ff_installed = firefox_installed()
+        self.browser_checks = {}
+        for group, label in BROWSER_GROUPS:
+            gl = QLabel(label)
+            gl.setObjectName("subtitle")
+            bl.addWidget(gl)
+            grid = QGridLayout()
+            grid.setHorizontalSpacing(12)
+            grid.setVerticalSpacing(2)
+            for row, b in enumerate(browsers_in_group(group)):
+                name = b["name"]
+                if b["id"] == "browser-firefox" and ff_installed:
+                    name = "Firefox (already installed)"
+                cb = QCheckBox(name)
+                cb.setToolTip(f"{b['blurb']}\nSource: {b['source']}\nLicense: {b['license']}")
+                if b["id"] == "browser-firefox" and ff_installed:
+                    cb.setChecked(False)
+                    cb.setEnabled(False)
+                cb.stateChanged.connect(self._sync_browsers)
+                self.browser_checks[b["id"]] = cb
+                src = muted(b["source"])
+                grid.addWidget(cb, row, 0)
+                grid.addWidget(src, row, 1)
+            grid.setColumnStretch(1, 1)
+            bl.addLayout(grid)
+        self.remove_firefox = QCheckBox("Remove Firefox afterwards")
+        self.remove_firefox.setToolTip(REMOVE_FIREFOX_LABEL)
+        self.remove_firefox.setEnabled(False)
+        self.remove_firefox.setVisible(ff_installed)
+        self.remove_firefox.stateChanged.connect(self._sync_browsers)
+        bl.addWidget(self.remove_firefox)
+        self.default_browser = QCheckBox("Make it my default browser")
+        self.default_browser.setEnabled(False)
+        bl.addWidget(self.default_browser)
+        self.browser_hint = muted("")
+        bl.addWidget(self.browser_hint)
+        layout.addWidget(bcard)
+
+        # V1.2: Bluetooth at boot
+        btcard = QFrame()
+        btcard.setObjectName("card")
+        btl = QVBoxLayout(btcard)
+        btl.setContentsMargins(14, 12, 14, 12)
+        self._orig_bt_boot = current_bluetooth_boot()
+        self.bt_boot_check = QCheckBox(BLUETOOTH["title"])
+        f = self.bt_boot_check.font()
+        f.setBold(True)
+        self.bt_boot_check.setFont(f)
+        self.bt_boot_check.setChecked(self._orig_bt_boot)
+        self.bt_boot_check.stateChanged.connect(self._sync_bluetooth)
+        btl.addWidget(self.bt_boot_check)
+        btl.addWidget(wrapped(BLUETOOTH["description"]))
+        self.bt_boot_hint = muted("")
+        btl.addWidget(self.bt_boot_hint)
+        layout.addWidget(btcard)
+
+        # LibreOffice
+        lcard = QFrame()
+        lcard.setObjectName("card")
+        ll = QVBoxLayout(lcard)
+        ll.setContentsMargins(14, 12, 14, 12)
+        self.libreoffice_check = QCheckBox(LIBREOFFICE["title"])
+        f = self.libreoffice_check.font()
+        f.setBold(True)
+        self.libreoffice_check.setFont(f)
+        self.libreoffice_check.stateChanged.connect(self._sync_apply)
+        ll.addWidget(self.libreoffice_check)
+        ll.addWidget(wrapped(LIBREOFFICE["description"]))
+        ll.addWidget(muted(f"License: {LIBREOFFICE['license']}  ·  Source: the distribution repositories"))
+        layout.addWidget(lcard)
+        layout.addStretch(1)
+        scroll.setWidget(host)
+        outer.addWidget(scroll, 1)
+
+        back = QPushButton("Back")
+        back.clicked.connect(lambda: self.stack.setCurrentWidget(self.page_consent))
+        self.basics_continue = QPushButton("Continue")
+        self.basics_continue.setObjectName("primary")
+        self.basics_continue.clicked.connect(self._on_basics_continue)
+        outer.addWidget(self._button_row(back, self.basics_continue))
+        self._sync_hostname()
+        self._sync_browsers()
+        self._sync_bluetooth()
+        return page
+
+    def bluetooth_change_id(self) -> str | None:
+        if not hasattr(self, "bt_boot_check"):
+            return None
+        return bluetooth_change_id(self._orig_bt_boot, self.bt_boot_check.isChecked())
+
+    def _sync_bluetooth(self, *_a) -> None:
+        now = "on" if self._orig_bt_boot else "off"
+        if self.bluetooth_change_id() is None:
+            self.bt_boot_hint.setText(f"Now: Bluetooth is {now} at boot. No change.")
+        elif self.bt_boot_check.isChecked():
+            self.bt_boot_hint.setText("Apply turns Bluetooth on at every boot.")
+        else:
+            self.bt_boot_hint.setText("Apply keeps Bluetooth off at boot (switch it on in the panel when you need it).")
+        if hasattr(self, "apply_btn"):
+            self._sync_apply()
+
+    def _hostname_value(self) -> str:
+        return normalize_hostname(self.hostname_edit.text())
+
+    def _sync_hostname(self, *_a) -> None:
+        raw = self.hostname_edit.text()
+        name = self._hostname_value()
+        if not raw.strip():
+            self.hostname_hint.setText("Enter a name, or put the old one back.")
+            self.basics_continue.setEnabled(False)
+            return
+        if not valid_hostname(name):
+            self.hostname_hint.setText("Use letters, numbers and dashes (up to 63).")
+            self.basics_continue.setEnabled(False)
+            return
+        self.basics_continue.setEnabled(True)
+        if name == self._orig_hostname:
+            self.hostname_hint.setText(f"Current name: {self._orig_hostname}. No change.")
+        elif name != raw:
+            self.hostname_hint.setText(f"Will be set as: {name}  (lowercase, dashes instead of spaces)")
+        else:
+            self.hostname_hint.setText(f"Will change from {self._orig_hostname} to {name} when you continue.")
+
+    def picked_browsers(self) -> list[str]:
+        return [bid for bid, cb in self.browser_checks.items() if cb.isChecked() and cb.isEnabled()]
+
+    def _sync_browsers(self, *_a) -> None:
+        picked = self.picked_browsers()
+        others = [b for b in picked if b != "browser-firefox"]
+        can_remove = bool(others) and "browser-firefox" not in picked
+        self.remove_firefox.setEnabled(can_remove)
+        if not can_remove and self.remove_firefox.isChecked():
+            self.remove_firefox.setChecked(False)
+        one = len(others) == 1 and browser(others[0]).get("default_ok", True)
+        self.default_browser.setEnabled(one)
+        if not one:
+            self.default_browser.setChecked(False)
+        if one:
+            self.default_browser.setText(f"Make {browser(others[0])['name']} my default browser")
+        else:
+            self.default_browser.setText("Make it my default browser (pick one browser)")
+        if picked:
+            names = ", ".join(browser(b)["name"] for b in picked)
+            msg = f"Will install: {names}."
+            if self.remove_firefox.isChecked():
+                msg += " Firefox will be removed after they install (your profile is kept)."
+            self.browser_hint.setText(msg)
+        else:
+            self.browser_hint.setText("No extra browser. Firefox stays.")
+        if hasattr(self, "apply_btn"):
+            self._sync_apply()
+
+    def basics_ids(self) -> list[str]:
+        ids = browser_selection_ids(self.picked_browsers(), self.remove_firefox.isChecked())
+        if self.libreoffice_check.isChecked():
+            ids.append(LIBREOFFICE["id"])
+        bt = self.bluetooth_change_id()
+        if bt:
+            ids.append(bt)
+        return ids
+
+    def _on_basics_continue(self) -> None:
+        name = self._hostname_value()
+        if valid_hostname(name) and name != self._orig_hostname:
+            self._after_hostname = self.page_addons
+            self._run_helper(["set-hostname", name], "hostname")
+            return
+        self._sync_apply()
+        self.stack.setCurrentWidget(self.page_addons)
+
+    def _build_addons(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(title("Optional add-ons"))
+        layout.addWidget(
+            muted(
+                "Everything starts unchecked except Automatic snapshots, which "
+                "is recommended on Btrfs (untick it if you don't want it). Apply "
+                "enables the matching third-party repository and installs just "
+                "those items."
+            )
+        )
+
+        self.show_all = QCheckBox("Show all hardware options (ASUS tools and the NVIDIA driver)")
+        self.show_all.stateChanged.connect(self._rebuild_cards)
+        layout.addWidget(self.show_all)
+
+        self.hw_note = muted("")
+        layout.addWidget(self.hw_note)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.cards_host = QWidget()
+        self.cards_layout = QVBoxLayout(self.cards_host)
+        self.cards_layout.setContentsMargins(0, 4, 8, 4)
+        self.cards_layout.setSpacing(8)
+        scroll.setWidget(self.cards_host)
+        layout.addWidget(scroll, 1)
+
+        # V1.2.2: the CPU undervolt and the GPU/battery settings moved to the
+        # Liberalis Power app (its CPU section opens the undervolt page).
+        self.power_app_btn = QPushButton("Liberalis Power…")
+        self.power_app_btn.setToolTip(POWER_APP["description"])
+        self.power_app_btn.clicked.connect(lambda: self.open_power_app())
+
+        self.apply_btn = QPushButton("Apply")
+        self.apply_btn.setObjectName("primary")
+        self.apply_btn.setEnabled(False)
+        self.apply_btn.clicked.connect(self._on_apply)
+        back = QPushButton("Back")
+        back.clicked.connect(lambda: self.stack.setCurrentWidget(self.page_basics))
+        skip = QPushButton("No thanks")
+        skip.setToolTip("Leave third-party repositories disabled and don't show this on login.")
+        skip.clicked.connect(self._on_no_thanks)
+        layout.addWidget(self._button_row(back, self.power_app_btn, skip, self.apply_btn))
+
+        self._rebuild_cards()
+        return page
+
+    def _rebuild_cards(self) -> None:
+        previously = {aid: card.is_checked() for aid, card in self.cards.items()}
+        if self.aura_check is not None:
+            previously[AURA["id"]] = self.aura_check.isChecked()
+        if self.ogc_check is not None:
+            previously[OGC_KERNEL["id"]] = self.ogc_check.isChecked()
+        prev_power = self.power_card.selected_key() if self.power_card else None
+        self.power_card = None
+        # deleteLater() alone leaves the old widgets visible until the event
+        # loop runs, so they overlap the replacements. Detach them first.
+        while self.cards_layout.count():
+            item = self.cards_layout.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
+        self.cards.clear()
+
+        asus = is_asus() or self.show_all.isChecked()
+        nvidia = has_nvidia_gpu() or self.show_all.isChecked()
+        snapshots = is_root_btrfs()
+        handheld = handheld_name()
+        show_handheld = handheld is not None or self.show_all.isChecked()
+        notes = []
+        if is_asus():
+            notes.append("This computer reports itself as ASUS, so the ASUS tools are listed.")
+        elif self.show_all.isChecked():
+            notes.append("ASUS tools are shown because you turned on Show all.")
+        else:
+            notes.append("ASUS tools are hidden because this computer does not report itself as ASUS.")
+        if has_nvidia_gpu():
+            notes.append("An NVIDIA display GPU was detected, so the NVIDIA driver is listed.")
+        elif self.show_all.isChecked():
+            notes.append("The NVIDIA driver is shown because you turned on Show all.")
+        else:
+            notes.append("The NVIDIA driver is hidden because no NVIDIA display GPU (PCI vendor 0x10de, class 0x03xxxx) was detected.")
+        if snapshots:
+            notes.append("The root filesystem is Btrfs, so automatic snapshots are listed (recommended, pre-ticked).")
+        else:
+            notes.append("Automatic snapshots are hidden because / is not Btrfs.")
+        if handheld:
+            notes.append(f"This is a {handheld}, so the TDP Control applet is listed.")
+        elif self.show_all.isChecked():
+            notes.append("TDP Control is shown because you turned on Show all; it only works on supported handhelds.")
+        dgpu = dgpu_firmware_state()
+        if dgpu == "disabled":
+            notes.append("The NVIDIA GPU is switched off in firmware (ASUS dgpu_disable), so it is not visible yet.")
+        self.hw_note.setText(" ".join(notes))
+
+        self.aura_check = None
+        self.ogc_check = None
+        if dgpu == "disabled":
+            self.cards_layout.addWidget(self._dgpu_card())
+        self.cards_layout.addWidget(self._power_app_card())
+
+        for addon in visible_addons(show_asus=asus, show_nvidia=nvidia, show_snapshots=snapshots,
+                                    show_handheld=show_handheld):
+            card = AddonCard(addon)
+            if addon["id"] in previously:
+                card.set_checked(previously[addon["id"]])
+            elif addon.get("default_checked"):
+                card.set_checked(True)
+            card.checkbox.stateChanged.connect(self._sync_apply)
+            self.cards[addon["id"]] = card
+            self.cards_layout.addWidget(card)
+            if addon["id"] == "asusctl":
+                # Power manager choice sits right under the ASUS tools card,
+                # and only where the ASUS section is shown.
+                current = current_power_manager()
+                if asusctl_installed():
+                    default = current
+                else:
+                    default = default_power_key(is_asus())
+                self.power_card = PowerCard(prev_power or default, current)
+                self.power_card.group.buttonClicked.connect(self._on_power_clicked)
+                card.checkbox.stateChanged.connect(self._sync_power)
+                self.cards_layout.addWidget(self.power_card)
+                self.cards_layout.addWidget(self._aura_card(previously.get(AURA["id"], False)))
+                # V1.2.2: the dGPU battery cutoff moved to Liberalis Power > GPU
+                # (see _power_app_card); the helper still accepts its IDs.
+        if ogc_unlocked():
+            self.cards_layout.addWidget(self._ogc_card(previously.get(OGC_KERNEL["id"], False)))
+        elif self.show_all.isChecked():
+            self.cards_layout.addWidget(muted(
+                "Experimental OGC gaming kernel: locked in this build until it passes "
+                "the G14 test (see docs/ogc-kernel-plan.md). The stock kernel "
+                "is used."
+            ))
+        self.cards_layout.addStretch(1)
+        self._sync_power()
+
+    # ---- V1.2.2: Liberalis Power (performance and power settings) ----------
+    def _power_app_card(self) -> QFrame:
+        card = QFrame()
+        card.setObjectName("card")
+        card.setStyleSheet(f"QFrame#card {{ border: 1px solid {MAGENTA}; }}")
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(14, 12, 14, 12)
+        head = wrapped(POWER_APP["title"])
+        f = head.font()
+        f.setBold(True)
+        head.setFont(f)
+        lay.addWidget(head)
+        lay.addWidget(wrapped(POWER_APP["description"]))
+        row = QHBoxLayout()
+        self.power_app_card_btn = QPushButton(POWER_APP["button"])
+        self.power_app_card_btn.setObjectName("primary")
+        self.power_app_card_btn.clicked.connect(lambda: self.open_power_app())
+        row.addWidget(self.power_app_card_btn)
+        row.addStretch(1)
+        lay.addLayout(row)
+        return card
+
+    def undervolt_available(self) -> bool:
+        """What Liberalis Power's CPU section offers: a supported CPU, or one
+        with an undervolt configured (so Reset stays reachable)."""
+        return undervolt_offered() or undervolt_configured() is not None
+
+    def open_power_app(self, section: str | None = None) -> bool:
+        prog = os.environ.get("LIBERALIS_WELCOME_POWER_APP", POWER_APP["command"])
+        args = []
+        if section:
+            args += ["--section", section]
+        if self.args.dry_run:
+            args.append("--dry-run")
+        self.power_app_launches = getattr(self, "power_app_launches", []) + [[prog] + args]
+        if os.environ.get("LIBERALIS_WELCOME_POWER_APP_NOLAUNCH"):
+            return True
+        return bool(QProcess.startDetached(prog, args))
+
+    # ---- V1.1 cards: dGPU wake, Aura colour, experimental OGC kernel ------
+    def _dgpu_card(self) -> QFrame:
+        card = QFrame()
+        card.setObjectName("card")
+        card.setStyleSheet(f"QFrame#card {{ border: 1px solid {WARN}; }}")
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(14, 12, 14, 12)
+        head = wrapped("Your NVIDIA GPU is switched off")
+        f = head.font()
+        f.setBold(True)
+        head.setFont(f)
+        lay.addWidget(head)
+        if dgpu_cut_by_liberalis():
+            lay.addWidget(wrapped(
+                "The Liberalis battery cutoff switched it off because the laptop "
+                "is on battery. Plugging in brings it back automatically; Wake "
+                "the dGPU brings it back now. Change the cutoff in Liberalis "
+                "Power > GPU."
+            ))
+        else:
+            lay.addWidget(wrapped(
+                "The laptop's firmware has the discrete GPU disabled (set by Armoury "
+                "Crate, asusctl or GPU Eco mode), so Linux cannot see it and the "
+                "NVIDIA driver is not offered. Wake it to turn it back on; the NVIDIA "
+                "option then appears below. Some laptops need a reboot to finish."
+            ))
+        lay.addWidget(muted("Writes 0 to dgpu_disable, then rescans the PCI bus (asks for your password)."))
+        self.dgpu_status = muted("")
+        lay.addWidget(self.dgpu_status)
+        row = QHBoxLayout()
+        btn = QPushButton("Wake the dGPU")
+        btn.setObjectName("primary")
+        btn.clicked.connect(lambda: self._run_helper(["wake-dgpu"], "wake-dgpu"))
+        row.addWidget(btn)
+        row.addStretch(1)
+        lay.addLayout(row)
+        return card
+
+    def _aura_card(self, checked: bool) -> QFrame:
+        card = QFrame()
+        card.setObjectName("card")
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(14, 12, 14, 12)
+        head = QHBoxLayout()
+        self.aura_check = QCheckBox(AURA["title"])
+        f = self.aura_check.font()
+        f.setBold(True)
+        self.aura_check.setFont(f)
+        self.aura_check.setChecked(checked)
+        head.addWidget(self.aura_check, 1)
+        swatch = QLabel("")
+        swatch.setFixedSize(QSize(44, 18))
+        swatch.setStyleSheet(f"background: {AURA['colour']}; border-radius: 4px;")
+        head.addWidget(swatch, 0)
+        lay.addLayout(head)
+        lay.addWidget(wrapped(AURA["description"]))
+        lay.addWidget(muted("Runs: " + " ".join(AURA["command"])))
+        self.aura_check.stateChanged.connect(self._on_aura_toggled)
+        return card
+
+    def _on_aura_toggled(self, *_a) -> None:
+        if self.aura_check and self.aura_check.isChecked() and not asusctl_installed() \
+                and "asusctl" in self.cards:
+            self.cards["asusctl"].set_checked(True)
+        self._sync_apply()
+
+    def _ogc_card(self, checked: bool) -> QFrame:
+        card = QFrame()
+        card.setObjectName("card")
+        card.setStyleSheet(f"QFrame#card {{ border: 1px solid {DANGER}; }}")
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(14, 12, 14, 12)
+        head = QHBoxLayout()
+        self.ogc_check = QCheckBox(OGC_KERNEL["title"])
+        f = self.ogc_check.font()
+        f.setBold(True)
+        self.ogc_check.setFont(f)
+        head.addWidget(self.ogc_check, 1)
+        badge = QLabel("EXPERIMENTAL")
+        badge.setObjectName("badge")
+        head.addWidget(badge, 0)
+        lay.addLayout(head)
+        lay.addWidget(wrapped(OGC_KERNEL["description"]))
+        for w in OGC_KERNEL["warnings"]:
+            lab = QLabel("• " + w)
+            lab.setWordWrap(True)
+            lab.setObjectName("warn")
+            lay.addWidget(lab)
+        lay.addWidget(muted(f"Undo: {OGC_KERNEL['revert']}"))
+        sb = secure_boot_state()
+        if sb == "enabled":
+            self.ogc_check.setEnabled(False)
+            lay.addWidget(muted("Not available: Secure Boot is on."))
+        else:
+            self.ogc_check.setChecked(checked)
+        self.ogc_check.stateChanged.connect(self._sync_apply)
+        return card
+
+    def _sync_apply(self, *_a) -> None:
+        if not hasattr(self, "apply_btn"):
+            return
+        extra = bool(self.basics_ids()) if hasattr(self, "libreoffice_check") else False
+        self.apply_btn.setEnabled(
+            any(c.is_checked() for c in self.cards.values())
+            or self.power_change_id() is not None
+            or bool(self.aura_check and self.aura_check.isChecked())
+            or bool(self.ogc_check and self.ogc_check.isChecked())
+            or extra
+        )
+
+    def _asus_tools_ticked(self) -> bool:
+        card = self.cards.get("asusctl")
+        return bool(card and card.is_checked())
+
+    def _on_power_clicked(self, _button=None) -> None:
+        # Choosing asusctl needs the ASUS tools: tick them automatically.
+        if (
+            self.power_card
+            and self.power_card.selected_key() == "asusctl"
+            and not asusctl_installed()
+            and "asusctl" in self.cards
+        ):
+            self.cards["asusctl"].set_checked(True)
+        self._sync_power()
+
+    def _sync_power(self) -> None:
+        pc = self.power_card
+        if pc is not None:
+            names = {"asusctl": "ASUS hybrid (asusctl + TuneD)", "tuned-ppd": "TuneD only (tuned-ppd)"}
+            cur = names[pc.current_key]
+            sel = pc.selected_key()
+            if not asusctl_installed() and not self._asus_tools_ticked():
+                if sel == "asusctl":
+                    msg = (
+                        f"Now: {cur}. asusctl takes over only if you tick ASUS "
+                        "tools above (choosing it here ticks them)."
+                    )
+                else:
+                    msg = f"Now: {cur}. No change."
+            elif self.power_change_id() is None:
+                msg = f"Now: {cur}. No change."
+            elif sel == pc.current_key and sel == "tuned-ppd":
+                msg = (
+                    f"Now: {cur}. Apply keeps it in charge and turns off "
+                    "asusd's own profile switching."
+                )
+            elif sel == pc.current_key:
+                msg = f"Now: {cur}. Apply keeps asusctl in charge."
+            else:
+                msg = f"Now: {cur}. Apply hands power profiles to {names[sel]}."
+            pc.status.setText(msg)
+        self._sync_apply()
+
+    def power_change_id(self) -> str | None:
+        """The power-* helper ID to send, or None if nothing should change."""
+        pc = self.power_card
+        if pc is None:
+            return None
+        sel = pc.selected_key()
+        if self._asus_tools_ticked():
+            # Fresh asusctl install: always tell the helper who owns profiles,
+            # so asusd and tuned-ppd never both run.
+            return pc.selected_install_id()
+        if asusctl_installed():
+            return pc.selected_install_id() if sel != pc.current_key else None
+        # No asusctl and not installing it: tuned-ppd stays, nothing to do.
+        return None
+
+    def selected_ids(self) -> list[str]:
+        ids = [
+            card.selected_install_id()
+            for card in self.cards.values()
+            if card.is_checked()
+        ]
+        power = self.power_change_id()
+        if power:
+            ids.append(power)
+        if self.aura_check is not None and self.aura_check.isChecked():
+            ids.append(AURA["id"])
+        if hasattr(self, "libreoffice_check"):
+            ids.extend(self.basics_ids())
+        if self.ogc_check is not None and self.ogc_check.isChecked():
+            ids.append(OGC_KERNEL["id"])
+        return ids
+
+    def _build_secureboot(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.addWidget(title("Secure Boot enrollment"))
+        self.sb_body = QLabel("")
+        self.sb_body.setWordWrap(True)
+        layout.addWidget(self.sb_body)
+        layout.addStretch(1)
+        back = QPushButton("Back")
+        back.clicked.connect(lambda: self.stack.setCurrentWidget(self._return_page or self.page_addons))
+        cont = QPushButton("Set MOK password and install")
+        cont.setObjectName("primary")
+        cont.clicked.connect(self._on_secureboot_continue)
+        layout.addWidget(self._button_row(back, cont))
+        return page
+
+    def _fill_secureboot(self) -> None:
+        self.sb_body.setTextFormat(Qt.PlainText)
+        ids = self._pending_ids or self.selected_ids()
+        if any(is_undervolt_set_id(i) for i in ids) and not selected_has_nvidia(ids):
+            self.sb_body.setText(
+                "Secure Boot is enabled on this machine. The undervolt uses "
+                "ryzenadj, which needs the ryzen_smu kernel module (an akmod "
+                "from Terra). With Secure Boot on, the kernel only loads it "
+                "if it is signed with a key you enrolled, and kernel lockdown "
+                "blocks RyzenAdj's /dev/mem fallback.\n\n"
+                "The helper will run kmodgenca -a if needed, then\n"
+                "    mokutil --import /etc/pki/akmods/certs/public_key.der\n"
+                "You will set a one-time password now. It is passed to "
+                "mokutil on standard input and is never written to the log.\n\n"
+                "Reboot afterwards and you will see a blue MOK Manager screen. "
+                "Choose Enroll MOK, then Continue, then Yes, and enter the same "
+                "password. The undervolt starts applying on the boot after "
+                "that. If you already enrolled this key for the NVIDIA "
+                "driver, you will not be asked again."
+            )
+            return
+        self.sb_body.setText(
+            "Secure Boot is enabled on this machine. RPM Fusion's NVIDIA "
+            "howto says the kernel module must be signed with a local akmods "
+            "key, and that key must be enrolled before the module can load "
+            "(otherwise you can get a blank screen).\n\n"
+            "The helper will run kmodgenca -a if needed, then\n"
+            "    mokutil --import /etc/pki/akmods/certs/public_key.der\n"
+            "as described in RPM Fusion's Secure Boot howto. You will set a "
+            "one-time password now. It is passed to mokutil on standard input "
+            "and is never written to the log.\n\n"
+            "After the driver has finished building (do not reboot early), "
+            "reboot and you will see a blue MOK Manager screen. Choose "
+            "Enroll MOK, then Continue, then Yes, and enter the same password. "
+            "After that, the NVIDIA module can load with Secure Boot still on.\n\n"
+            "On hybrid laptops, the NVIDIA driver's own runtime power "
+            "management handles offload. Cardwire and asusctl GPU modes are "
+            "optional, not required."
+        )
+
+    def _build_undervolt(self) -> QWidget:
+        page = QWidget()
+        outer = QVBoxLayout(page)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.addWidget(title(UNDERVOLT["title"]))
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        host = QWidget()
+        layout = QVBoxLayout(host)
+        layout.setContentsMargins(0, 4, 8, 4)
+        layout.setSpacing(8)
+
+        # V1.1: result of the last Apply / Reset / Verify, shown here instead
+        # of on a separate page.
+        self.uv_banner = QLabel("")
+        self.uv_banner.setWordWrap(True)
+        self.uv_banner.setTextFormat(Qt.RichText)
+        self.uv_banner.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.uv_banner.hide()
+        layout.addWidget(self.uv_banner)
+        self.uv_log_row = self._log_buttons_row()
+        self.uv_log_row.hide()
+        layout.addWidget(self.uv_log_row)
+
+        self.uv_cpu = QLabel("")
+        self.uv_cpu.setWordWrap(True)
+        layout.addWidget(self.uv_cpu)
+        self.uv_untested = QLabel(UNDERVOLT["untested_warning"])
+        self.uv_untested.setObjectName("warn")
+        self.uv_untested.setWordWrap(True)
+        layout.addWidget(self.uv_untested)
+
+        stat = QFrame()
+        stat.setObjectName("card")
+        sl = QVBoxLayout(stat)
+        sl.setContentsMargins(14, 10, 14, 10)
+        sl.setSpacing(4)
+        self.uv_status = QLabel("")
+        self.uv_status.setWordWrap(True)
+        self.uv_status.setTextFormat(Qt.RichText)
+        sl.addWidget(self.uv_status)
+        self.uv_readback = muted(UNDERVOLT["readback_note"])
+        self.uv_readback.setWordWrap(True)
+        sl.addWidget(self.uv_readback)
+        vrow = QHBoxLayout()
+        self.uv_refresh_btn = QPushButton("Refresh")
+        self.uv_refresh_btn.setToolTip("Re-read the status (liberalis-undervolt status; no password).")
+        self.uv_refresh_btn.clicked.connect(self._refresh_undervolt)
+        self.uv_verify_btn = QPushButton("Verify")
+        self.uv_verify_btn.setToolTip("Ask the CPU's SMU now and show the recorded state "
+                                      "(sudo liberalis-undervolt verify; asks for your password).")
+        self.uv_verify_btn.clicked.connect(lambda: self._run_helper(["verify-undervolt"], "verify"))
+        vrow.addWidget(self.uv_refresh_btn)
+        vrow.addWidget(self.uv_verify_btn)
+        vrow.addStretch(1)
+        sl.addLayout(vrow)
+        self.uv_verify_out = QTextEdit()
+        self.uv_verify_out.setReadOnly(True)
+        self.uv_verify_out.setMaximumHeight(110)
+        self.uv_verify_out.hide()
+        sl.addWidget(self.uv_verify_out)
+        layout.addWidget(stat)
+
+        warn = QFrame()
+        warn.setObjectName("card")
+        warn.setStyleSheet(f"QFrame#card {{ border: 1px solid {DANGER}; }}")
+        wl = QVBoxLayout(warn)
+        wl.setContentsMargins(14, 12, 14, 12)
+        head = QLabel("Read this first")
+        head.setObjectName("error")
+        f = head.font()
+        f.setBold(True)
+        head.setFont(f)
+        wl.addWidget(head)
+        disc = QLabel(UNDERVOLT["disclaimer"])
+        disc.setWordWrap(True)
+        wl.addWidget(disc)
+        # QCheckBox text does not wrap, so the full statement is a wrapped
+        # label and the checkbox itself carries a short "accept" text.
+        accept_text = QLabel(UNDERVOLT["accept_label"])
+        accept_text.setWordWrap(True)
+        wl.addWidget(accept_text)
+        self.uv_accept = QCheckBox("I accept this risk")
+        self.uv_accept.setChecked(False)
+        self.uv_accept.stateChanged.connect(self._sync_undervolt)
+        wl.addWidget(self.uv_accept)
+        layout.addWidget(warn)
+
+        opts = QFrame()
+        opts.setObjectName("card")
+        ol = QVBoxLayout(opts)
+        ol.setContentsMargins(14, 12, 14, 12)
+        ol.addWidget(QLabel("All-core Curve Optimizer offset (counts, not millivolts):"))
+        self.uv_group = QButtonGroup(self)
+        self.uv_group.setExclusive(True)
+        self.uv_buttons: dict[str, QRadioButton] = {}
+        for i, ch in enumerate(UNDERVOLT["choices"]):
+            rb = QRadioButton(f"{ch['label']}   ·   ryzenadj --set-coall={ch['hex']}")
+            self.uv_group.addButton(rb, i)
+            self.uv_buttons[ch["id"]] = rb
+            ol.addWidget(rb)
+        self.uv_group.buttonClicked.connect(self._sync_undervolt)
+        ol.addWidget(muted(
+            "One count is a small voltage step (often quoted as about 3–5 mV; AMD "
+            "does not publish a fixed figure). Start at -5. Nothing is selected "
+            "until you choose."
+        ))
+        ol.addWidget(muted(
+            "Installs akmod-ryzen_smu and ryzen_smu from Terra and ryzenadj from "
+            "the COPR shdwchn10/ryzenadj (only that one package is allowed from "
+            "it). Applied by liberalis-undervolt.service on every boot and again "
+            "after every resume, until you reset it. If a boot does not shut "
+            "down cleanly while undervolted, the next boot skips it; after two "
+            "in a row it stays off until you set it again. Command line: "
+            "liberalis-undervolt status | verify | set -5|-10|-15 | reset"
+        ))
+        layout.addWidget(opts)
+        layout.addStretch(1)
+        scroll.setWidget(host)
+        outer.addWidget(scroll, 1)
+
+        self.uv_back = QPushButton("Back")
+        self.uv_back.clicked.connect(self._undervolt_back)
+        self.uv_reset_btn = QPushButton("Reset to stock")
+        self.uv_reset_btn.setToolTip("Remove the undervolt now and stop applying it at boot (sudo liberalis-undervolt reset).")
+        self.uv_reset_btn.clicked.connect(self._on_undervolt_reset)
+        self.uv_apply_btn = QPushButton("Apply undervolt")
+        self.uv_apply_btn.setObjectName("primary")
+        self.uv_apply_btn.setEnabled(False)
+        self.uv_apply_btn.clicked.connect(self._on_undervolt_apply)
+        row = QWidget()
+        rl = QHBoxLayout(row)
+        rl.setContentsMargins(0, 8, 0, 0)
+        rl.addWidget(self.uv_back)
+        rl.addStretch(1)
+        rl.addWidget(self.uv_reset_btn)
+        rl.addWidget(self.uv_apply_btn)
+        outer.addWidget(row)
+        self._uv_standalone = False
+        self._refresh_undervolt()
+        return page
+
+    def _refresh_undervolt(self) -> None:
+        row, reason = undervolt_cpu()
+        supported = row is not None and not reason
+        cpu = html.escape(f"{cpu_model_name()} (family:model {cpu_family_model()})")
+        if supported:
+            label = "tested" if row["tested"] else "untested, may not work on your CPU"
+            self.uv_cpu.setText(
+                f"CPU: {cpu}<br>Detected generation: <b>{html.escape(row['name'])}</b> "
+                f"({label}). SMU command: ryzenadj --set-coall ({row['mailbox']} "
+                f"message {row['smu_msg']})."
+            )
+        else:
+            self.uv_cpu.setText(
+                f"CPU: {cpu}<br><b>Not available on this CPU</b>: {html.escape(reason)}. "
+                "Only Reset to stock is offered."
+            )
+        self.uv_untested.setVisible(supported and not row["tested"])
+
+        live = undervolt_live_status()
+        cur = undervolt_configured()
+        lines = []
+        if cur is None:
+            lines.append("Configured: <b>stock</b> (no undervolt).")
+        else:
+            lines.append(f"Configured: <b>{cur}</b> counts ({undervolt_encode(cur)}), "
+                         "every boot and resume.")
+        active = live.get("active")
+        why = html.escape(live.get("active_why", ""))
+        if active == "yes":
+            lines.append(f"Active now: <b>yes</b>: {why}.")
+        elif active == "stock":
+            lines.append("Active now: no, CPU at stock.")
+        elif active == "no":
+            lines.append(f"Active now: <b>no</b>: {why}.")
+        else:
+            lines.append(f"Active now: unknown (liberalis-undervolt status unavailable). "
+                         f"This boot: {html.escape(undervolt_boot_state())}.")
+        safety = live.get("safety", "")
+        fails = live.get("failed_boots", "0")
+        if safety == "engaged":
+            lines.append(f"<span style='color:{WARN}'>Boot safety: <b>engaged</b>: this boot "
+                         "skipped the undervolt because the previous boot did not shut "
+                         "down cleanly.</span>")
+        elif safety == "suspended":
+            lines.append(f"<span style='color:{DANGER}'>Boot safety: <b>suspended</b> after "
+                         f"{html.escape(fails)} failed boots in a row. Apply again or Reset "
+                         "to stock.</span>")
+        elif safety == "armed":
+            lines.append("Boot safety: armed (a crash or forced power-off makes the next "
+                         "boot skip the undervolt).")
+        elif live:
+            lines.append("Boot safety: not engaged.")
+        if live.get("last_time"):
+            lines.append(
+                "Last write: " + html.escape(
+                    f"{live['last_time']} ({live.get('last_mode', '?')}), "
+                    f"--set-coall={live.get('last_value', '?')}, "
+                    f"ryzenadj exit {live.get('last_rc', '?')}: {live.get('last_output', '')}"
+                )
+            )
+        if live:
+            lines.append(html.escape(f"Service: {live.get('service', 'unknown')} · "
+                                     f"ryzen_smu: {live.get('ryzen_smu', '?')}"))
+        self.uv_status.setText("<br>".join(lines))
+        self.uv_readback.setVisible(supported or cur is not None)
+
+        self.uv_reset_btn.setEnabled(cur is not None or bool(self.args.screenshot_dir))
+        for w in (self.uv_accept, *self.uv_buttons.values()):
+            w.setEnabled(supported)
+        self._sync_undervolt()
+
+    def _sync_undervolt(self, *_args) -> None:
+        chosen = self.uv_group.checkedButton() is not None
+        self.uv_apply_btn.setEnabled(
+            chosen and self.uv_accept.isChecked() and self.uv_accept.isEnabled()
+        )
+
+    def _set_uv_banner(self, ok: bool, text: str) -> None:
+        colour = CYAN if ok else DANGER
+        self.uv_banner.setText(f"<span style='color:{colour}'><b>{html.escape(text)}</b></span>")
+        self.uv_banner.show()
+        self.uv_log_row.path_label.setText(self._log_path_text())
+        self.uv_log_row.setVisible(bool(self._log_buf))
+        scroll = self.page_undervolt.findChild(QScrollArea)
+        if scroll:
+            scroll.verticalScrollBar().setValue(0)
+
+    def _open_undervolt(self, standalone: bool) -> None:
+        self.uv_banner.hide()
+        self.uv_log_row.hide()
+        self.uv_verify_out.hide()
+        self._uv_standalone = standalone
+        self.uv_back.setText("Close" if standalone else "Back")
+        self._refresh_undervolt()
+        self.stack.setCurrentWidget(self.page_undervolt)
+
+    def _undervolt_back(self) -> None:
+        if self._uv_standalone:
+            self.close()
+        else:
+            self.stack.setCurrentWidget(self.page_addons)
+
+    def _undervolt_selected_id(self) -> str | None:
+        for aid, rb in self.uv_buttons.items():
+            if rb.isChecked():
+                return aid
+        return None
+
+    def _on_undervolt_apply(self) -> None:
+        aid = self._undervolt_selected_id()
+        if not aid or not self.uv_accept.isChecked():
+            return
+        ch = next(c for c in UNDERVOLT["choices"] if c["id"] == aid)
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Warning)
+        box.setWindowTitle("Apply CPU undervolt?")
+        box.setText(
+            f"Apply an all-core Curve Optimizer offset of {ch['offset']} counts "
+            f"({ch['hex']}) on every boot and resume?"
+        )
+        box.setInformativeText(UNDERVOLT["after_apply"])
+        box.setStandardButtons(QMessageBox.Apply | QMessageBox.Cancel)
+        box.setDefaultButton(QMessageBox.Cancel)
+        if box.exec() != QMessageBox.Apply:
+            return
+        self._return_page = self.page_undervolt
+        self._begin([aid])
+
+    def _on_undervolt_reset(self) -> None:
+        self._return_page = self.page_undervolt
+        self._begin([UNDERVOLT["reset_id"]])
+
+    def _build_progress(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        self.progress_title = title("Installing…")
+        layout.addWidget(self.progress_title)
+        self.progress_status = QLabel("Starting…")
+        self.progress_status.setWordWrap(True)
+        layout.addWidget(self.progress_status)
+        self.log = QTextEdit()
+        self.log.setReadOnly(True)
+        layout.addWidget(self.log, 1)
+        self.progress_hint = muted(
+            "The NVIDIA kernel module, if you selected it, can take several "
+            "minutes to build. Do not reboot until this window says the module is ready."
+        )
+        layout.addWidget(self.progress_hint)
+        return page
+
+    def _build_result(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        self.result_title = title("Done")
+        layout.addWidget(self.result_title)
+        self.result_body = QLabel("")
+        self.result_body.setWordWrap(True)
+        self.result_body.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        # V1.1: the first error goes at the top, so nobody has to dig.
+        self.result_first_error = QLabel("")
+        self.result_first_error.setObjectName("error")
+        self.result_first_error.setWordWrap(True)
+        self.result_first_error.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.result_first_error.hide()
+        layout.addWidget(self.result_first_error)
+        layout.addWidget(self.result_body)
+        self.result_log = QTextEdit()
+        self.result_log.setReadOnly(True)
+        layout.addWidget(self.result_log, 1)
+        self.result_log_row = self._log_buttons_row()
+        layout.addWidget(self.result_log_row)
+        row = QWidget()
+        rl = QHBoxLayout(row)
+        rl.setContentsMargins(0, 8, 0, 0)
+        self.result_back_btn = QPushButton("Back to setup")
+        self.result_back_btn.setToolTip("Go back to the page you came from, to change or add something.")
+        self.result_back_btn.clicked.connect(self._on_retry)
+        rl.addWidget(self.result_back_btn)
+        rl.addStretch(1)
+        self.retry_btn = QPushButton("Retry")
+        self.retry_btn.clicked.connect(self._on_retry)
+        self.close_btn = QPushButton("Close")
+        self.close_btn.setObjectName("primary")
+        self.close_btn.clicked.connect(self.close)
+        rl.addWidget(self.retry_btn)
+        rl.addWidget(self.close_btn)
+        layout.addWidget(row)
+        return page
+
+    # ---- actions --------------------------------------------------------
+    def _on_later(self) -> None:
+        # Do not write the done flag; autostart will show this again.
+        self.close()
+
+    def _on_dont_show(self) -> None:
+        write_done_flag("dismissed")
+        self.close()
+
+    def _on_no_thanks(self) -> None:
+        write_done_flag("skipped")
+        self.close()
+
+    def _needs_mok(self) -> bool:
+        return (
+            selected_needs_akmod_key(self._pending_ids or self.selected_ids())
+            and secure_boot_state() == "enabled"
+            and not self.args.screenshot_dir
+        )
+
+    def _on_apply(self) -> None:
+        self._return_page = self.page_addons
+        self._begin(self.selected_ids())
+
+    def _begin(self, ids: list[str]) -> None:
+        if not ids:
+            return
+        self._pending_ids = list(ids)
+        offline_ok = all(i == UNDERVOLT["reset_id"] for i in ids)
+        if not offline_ok and not network_available() and not self.args.dry_run:
+            self._show_result(
+                "You're offline",
+                "No network connection was found, so nothing was installed and "
+                "no third-party repository was enabled. This window will appear "
+                "again on the next login, or you can open Liberalis Welcome from "
+                "the application menu when you're back online.",
+                kind="offline",
+                set_done=False,
+            )
+            return
+        if selected_needs_akmod_key(ids) and secure_boot_state() == "enabled":
+            self._fill_secureboot()
+            self.stack.setCurrentWidget(self.page_secureboot)
+            return
+        self._start_install(ids)
+
+    def _on_secureboot_continue(self) -> None:
+        dlg = MokDialog(self)
+        if dlg.exec() != QDialog.Accepted:
+            dlg.wipe()
+            return
+        self.mok_password = dlg.password()
+        dlg.wipe()
+        self._start_install(self._pending_ids or self.selected_ids())
+
+    def _on_retry(self) -> None:
+        if self.mok_password:
+            self.mok_password = None
+        if self._return_page is self.page_undervolt:
+            self._refresh_undervolt()
+        self.stack.setCurrentWidget(self._return_page or self.page_addons)
+
+    def _start_install(self, ids: list[str]) -> None:
+        self._run_helper(["install", *ids], "install")
+
+    def _run_helper(self, args: list[str], mode: str) -> None:
+        """Run the privileged helper (pkexec) with a whitelisted action."""
+        self._mode = mode
+        self._results_ok.clear()
+        self._results_fail.clear()
+        self._log_buf = ""
+        self._partial = ""
+        self._helper_logfile = None
+        self._user_logfile = None
+        self._reboot_recommended = False
+        self._sent_mok = False
+        self.log.clear()
+        heading = {
+            "install": "Installing…",
+            "upgrade": "Updating the system…",
+            "hostname": "Setting the computer name…",
+            "verify": "Reading the undervolt back from the CPU…",
+            "wake-dgpu": "Waking the NVIDIA GPU…",
+            "boot-previous": "Setting up a one-time boot of the previous kernel…",
+        }.get(mode, "Working…")
+        self.progress_title.setText(heading)
+        self.progress_hint.setVisible(mode == "install")
+        self.progress_status.setText("Starting the privileged helper…")
+        self.stack.setCurrentWidget(self.page_progress)
+
+        helper = helper_path()
+        use_dry = bool(self.args.dry_run) or os.environ.get("LIBERALIS_WELCOME_NO_PKEXEC") in (
+            "1",
+            "true",
+            "yes",
+        )
+        if use_dry:
+            cmd = [helper, "--dry-run", *args]
+        else:
+            cmd = ["pkexec", helper, *args]
+        self._append_log("$ " + " ".join(cmd))
+
+        self._proc = QProcess(self)
+        self._proc.setProcessChannelMode(QProcess.MergedChannels)
+        self._proc.readyReadStandardOutput.connect(self._on_proc_output)
+        self._proc.finished.connect(self._on_proc_finished)
+        self._proc.start(cmd[0], cmd[1:])
+        if not self._proc.waitForStarted(8000):
+            self._show_result(
+                "Could not start the installer",
+                f"Failed to launch:\n{' '.join(cmd)}\n\n{self._proc.errorString()}",
+                kind="error",
+                set_done=False,
+            )
+
+    def _append_log(self, text: str) -> None:
+        self.log.append(text)
+        self._log_buf += text + "\n"
+
+    def _handle_line(self, line: str) -> None:
+        if line.startswith("READY_FOR_MOK_PASSWORD"):
+            self._send_mok_password()
+            # Do not show this protocol line as something the user must act on twice.
+            self.progress_status.setText("Enrolling the Secure Boot key…")
+            return
+        if line.startswith("LOGFILE "):
+            self._helper_logfile = line[len("LOGFILE "):].strip()
+        if line.startswith("REBOOT_RECOMMENDED"):
+            self._reboot_recommended = True
+        if line.startswith("STATUS "):
+            self.progress_status.setText(line[len("STATUS ") :])
+        if line.startswith("RESULT_OK "):
+            self._results_ok.append(line[len("RESULT_OK ") :])
+        elif line.startswith("RESULT_FAIL "):
+            self._results_fail.append(line[len("RESULT_FAIL ") :])
+        self._append_log(line)
+
+    def feed_output(self, data: str) -> None:
+        """Split helper output into lines, keeping an unfinished last line
+        for the next read (V1 split every chunk, so a line cut between two
+        reads was shown as two broken lines and protocol lines could be missed)."""
+        data = self._partial + data
+        parts = data.split("\n")
+        self._partial = parts.pop()
+        for raw in parts:
+            self._handle_line(clean_log_line(raw))
+
+    def _on_proc_output(self) -> None:
+        if not self._proc:
+            return
+        data = bytes(self._proc.readAllStandardOutput()).decode("utf-8", "replace")
+        self.feed_output(data)
+
+    def _send_mok_password(self) -> None:
+        if self._sent_mok or not self._proc:
+            return
+        if not self.mok_password:
+            self._append_log("ERROR: no MOK password was set; cannot enroll the key")
+            return
+        payload = (self.mok_password + "\n").encode("utf-8")
+        self._proc.write(payload)
+        self._proc.closeWriteChannel()
+        self._sent_mok = True
+        # Drop our copy as soon as it has been handed to the helper.
+        self.mok_password = None
+
+    def _on_proc_finished(self, code: int, _status) -> None:
+        # Drain anything still buffered, then the unfinished last line.
+        self._on_proc_output()
+        if self._partial:
+            self._handle_line(clean_log_line(self._partial))
+            self._partial = ""
+        # Wipe any leftover password.
+        self.mok_password = None
+        self._user_logfile = save_user_log(self._mode, self._log_buf)
+        self.finish_mode(code)
+
+    def _after_bluetooth_result(self) -> None:
+        """V1.2: after a successful Bluetooth-at-boot change, mirror it into the
+        user's KDE setting and make it the new 'current' state."""
+        for res in self._results_ok:
+            if res.startswith("bluetooth-boot:"):
+                on = res.split(":", 1)[1].strip() == "on"
+                write_user_bluetooth_pref(on)
+                if hasattr(self, "bt_boot_check"):
+                    self._orig_bt_boot = on
+                    self.bt_boot_check.setChecked(on)
+                    self._sync_bluetooth()
+
+    def finish_mode(self, code: int) -> None:
+        mode = self._mode
+        log = self._log_buf
+        err = first_error(log)
+        if mode == "upgrade":
+            self._update_done = code == 0
+            if code == 0:
+                msg = "The system is up to date."
+                if self._reboot_recommended:
+                    msg += " A new kernel was installed: restart to use it (or continue and restart later)."
+                self._set_update_status(True, msg)
+                self.update_btn.setText("Continue")
+                self.update_skip.hide()
+            elif code == 2:
+                self._set_update_status(False, "Could not reach the update servers. Check the network and try again.")
+            else:
+                self._set_update_status(False, "The update did not finish." + (f" First error: {err}" if err else ""))
+                self.update_btn.setText("Try again")
+            self.reboot_btn.setVisible(self._reboot_recommended)
+            self.update_log_row.path_label.setText(self._log_path_text())
+            self.update_log_row.show()
+            self.stack.setCurrentWidget(self.page_update)
+            return
+        if mode == "boot-previous":
+            ok = code == 0
+            lines = [ln for ln in log.splitlines() if ln and not ln.startswith(("$", "LOGFILE", "STATUS Liberalis", "DONE"))]
+            self._set_update_status(ok, (lines[-1] if lines else "") if ok else
+                                    "Could not set that up." + (f" {err}" if err else ""))
+            self.stack.setCurrentWidget(self.page_update)
+            return
+        if mode == "hostname":
+            if code == 0:
+                self._orig_hostname = self._hostname_value()
+                self._sync_hostname()
+                self.stack.setCurrentWidget(self._after_hostname or self.page_addons)
+            else:
+                self.hostname_hint.setText("Could not change the name." + (f" {err}" if err else ""))
+                self.stack.setCurrentWidget(self.page_basics)
+            self._sync_apply()
+            return
+        if mode == "wake-dgpu":
+            self._rebuild_cards()
+            if code == 0 and has_nvidia_gpu():
+                self.hw_note.setText("The NVIDIA GPU is awake and detected, so the NVIDIA driver is listed. "
+                                     + self.hw_note.text())
+            elif code in (0, 3) and "RESULT_PARTIAL" in log:
+                self.hw_note.setText("The GPU was switched on in firmware but has not appeared yet. "
+                                     "Restart, then open Liberalis Welcome again. " + self.hw_note.text())
+            elif code != 0:
+                self.hw_note.setText("Could not wake the GPU." + (f" {err}. " if err else " ") + self.hw_note.text())
+            self.stack.setCurrentWidget(self.page_addons)
+            return
+        if mode == "verify":
+            self._refresh_undervolt()
+            shown = "\n".join(ln for ln in log.splitlines()
+                              if not ln.startswith(("$", "LOGFILE", "STATUS Liberalis", "DONE")))
+            self.uv_verify_out.setPlainText(shown.strip() or "(no output)")
+            self.uv_verify_out.show()
+            self._set_uv_banner(code == 0, "Verify finished: the CPU's SMU answered just now (see below). The offset itself is write-only, so 'Active now' is based on the SMU accepting it."
+                                if code == 0 else "Verify failed." + (f" First error: {err}" if err else ""))
+            self.stack.setCurrentWidget(self.page_undervolt)
+            return
+        # install
+        ids = self._pending_ids or self.selected_ids()
+        self._after_bluetooth_result()
+        if self._return_page is self.page_undervolt:
+            # V1.1: undervolt Apply / Reset come back to the undervolt page
+            # with a refreshed status card instead of a page whose only
+            # button closed the app.
+            self._refresh_undervolt()
+            now = datetime.datetime.now().strftime("%H:%M")
+            if code == 0:
+                if UNDERVOLT["reset_id"] in ids:
+                    msg = f"Reset to stock at {now}. The CPU is back to stock and nothing is applied at boot."
+                else:
+                    uv = next((i for i in ids if is_undervolt_set_id(i)), "")
+                    msg = (f"Applied {uv.replace('undervolt', '')} at {now}. Check 'Active now' below; "
+                           "press Verify to ask the CPU's SMU directly.")
+                write_done_flag("installed")
+                self._set_uv_banner(True, msg)
+            elif code == 2 or "ERROR_NETWORK" in log:
+                self._set_uv_banner(False, "Could not reach the repositories. Connect to the internet and try again.")
+            else:
+                self._set_uv_banner(False, "That did not work." + (f" First error: {err}" if err else "")
+                                    + " Nothing else was changed.")
+            self.stack.setCurrentWidget(self.page_undervolt)
+            return
+        log = self._log_buf
+        if code == 0:
+            extra = []
+            if any(is_undervolt_set_id(i) for i in ids):
+                extra.append(UNDERVOLT["after_apply"])
+            if UNDERVOLT["reset_id"] in ids:
+                extra.append("The CPU undervolt was removed and the CPU is back to stock.")
+            if selected_has_nvidia(ids):
+                extra.append(
+                    "If you installed the NVIDIA driver, do not reboot until "
+                    "the log shows a module version from "
+                    "'modinfo -F version nvidia'. After reboot, if Secure Boot "
+                    "is on, complete Enroll MOK at the blue screen."
+                )
+            if OGC_KERNEL["id"] in ids:
+                extra.append("The OGC kernel is now in the boot menu. Your normal kernel is still "
+                             "the default; pick OGC in the boot menu to try it.")
+            if self.default_browser.isChecked() and self.default_browser.isEnabled():
+                others = [b for b in self.picked_browsers() if b != "browser-firefox"]
+                if len(others) == 1:
+                    extra.append(set_default_browser(others[0]) if not self.args.dry_run
+                                 else f"(dry-run) would make {browser(others[0])['name']} the default browser.")
+            body = ("The packages you selected were installed.\n"
+                    if any(i != UNDERVOLT["reset_id"] for i in ids) else "Done.\n")
+            if self._results_ok:
+                body += "\nSucceeded:\n- " + "\n- ".join(self._results_ok)
+            if extra:
+                body += "\n\n" + " ".join(extra)
+            self._show_result("All done", body, kind="ok", set_done=True, log=log)
+        elif code == 2 or "ERROR_NETWORK" in log:
+            self._show_result(
+                "You're offline",
+                "The installer could not reach the repository. Connect to the "
+                "internet and press Retry. Otherwise this window will appear "
+                "again on the next login.",
+                kind="offline",
+                set_done=False,
+                log=log,
+            )
+        else:
+            kind = "partial" if self._results_ok and self._results_fail else "error"
+            title_ = "Some items failed" if kind == "partial" else "Install failed"
+            if kind == "partial":
+                # Something did install, so first-login setup is over. Do not
+                # reopen on every login over one failed item (e.g. a service
+                # that cannot start on this hardware); retry from the app menu.
+                body = ("Everything else finished. Retry now, or open Liberalis Welcome "
+                        "from the application menu later. It will not open "
+                        "automatically again.")
+            else:
+                body = ("Retry now, or open Liberalis Welcome "
+                        "from the application menu later.")
+            if self._results_ok:
+                body += "\n\nSucceeded:\n- " + "\n- ".join(self._results_ok)
+            if self._results_fail:
+                body += "\n\nFailed:\n- " + "\n- ".join(self._results_fail)
+            self._show_result(title_, body, kind=kind, set_done=(kind == "partial"), log=log)
+
+    def _show_result(self, heading: str, body: str, *, kind: str, set_done: bool, log: str = "") -> None:
+        self.result_title.setText(heading)
+        self.result_body.setText(body)
+        full = log or self._log_buf
+        err = first_error(full) if kind in ("error", "partial") else None
+        if err:
+            self.result_first_error.setText(f"First error: {err}")
+        self.result_first_error.setVisible(bool(err))
+        self.result_log.setPlainText(full)
+        self.result_log.setVisible(bool(full) and kind != "offline")
+        self.result_log_row.path_label.setText(self._log_path_text())
+        self.result_log_row.setVisible(bool(full) and kind != "offline")
+        self.retry_btn.setVisible(kind in ("error", "partial", "offline"))
+        self.result_back_btn.setVisible(kind in ("ok", "partial", "error"))
+        # Any install attempt that reached the network ends first-login setup;
+        # it only comes back when the user opens it from the app menu. Offline
+        # means nothing happened, so it reappears on the next login.
+        if kind != "offline":
+            write_done_flag("installed" if kind == "ok" else kind)
+        self.stack.setCurrentWidget(self.page_result)
+
+    # ---- screenshot helper ---------------------------------------------
+    def show_page_named(self, name: str) -> None:
+        mapping = {
+            "welcome": self.page_welcome,
+            "update": self.page_update,
+            "basics": self.page_basics,
+            "consent": self.page_consent,
+            "addons": self.page_addons,
+            "secureboot": self.page_secureboot,
+            "progress": self.page_progress,
+            "result": self.page_result,
+            "undervolt": self.page_undervolt,
+        }
+        if name == "secureboot":
+            self._fill_secureboot()
+        if name == "progress":
+            self.progress_status.setText("Building the NVIDIA kernel module (akmods --force). This can take several minutes.")
+            self.log.setPlainText(
+                "STATUS Following RPM Fusion Howto/NVIDIA\n"
+                "STATUS Installing packages: akmod-nvidia xorg-x11-drv-nvidia-cuda libva-nvidia-driver\n"
+                "STATUS Building the NVIDIA kernel module (akmods --force). This can take several minutes.\n"
+            )
+        self.stack.setCurrentWidget(mapping[name])
+        self.repaint()
+
+
+def take_screenshots(window: WelcomeWindow, dest: Path) -> None:
+    dest.mkdir(parents=True, exist_ok=True)
+    app = QApplication.instance()
+
+    def snap(name: str, page: str, setup=None):
+        if setup:
+            setup()
+        window.show_page_named(page)
+        app.processEvents()
+        QTimer.singleShot(0, lambda: None)
+        app.processEvents()
+        pix = window.grab()
+        path = dest / f"{name}.png"
+        pix.save(str(path), "PNG")
+        print(f"wrote {path} ({pix.width()}x{pix.height()})")
+
+    # 1–2 intro
+    snap("01-welcome", "welcome")
+    snap("02-consent", "consent")
+
+    # 3 addons, all unchecked, show all so ASUS + NVIDIA are visible
+    def setup_addons_empty():
+        window.show_all.setChecked(True)
+        window._rebuild_cards()
+
+    snap("03-addons", "addons", setup_addons_empty)
+
+    # 4 some items checked, including codecs and nvidia
+    def setup_addons_selected():
+        window.show_all.setChecked(True)
+        window._rebuild_cards()
+        for aid in ("asusctl", "multimedia", "nvidia", "scopebuddy", "snapshots"):
+            if aid in window.cards:
+                window.cards[aid].set_checked(True)
+
+    snap("04-addons-selected", "addons", setup_addons_selected)
+
+    def setup_addons_lower():
+        setup_addons_selected()
+
+    snap("04b-addons-codecs-nvidia", "addons", setup_addons_lower)
+    # After layout, show the codecs card and NVIDIA, then
+    # a second frame scrolled to Automatic snapshots.
+    scroll = window.page_addons.findChild(QScrollArea)
+    if scroll and "multimedia" in window.cards:
+        app.processEvents()
+        scroll.ensureWidgetVisible(window.cards["multimedia"], 16, 16)
+        app.processEvents()
+        pix = window.grab()
+        path = dest / "04b-addons-codecs-nvidia.png"
+        pix.save(str(path), "PNG")
+        print(f"rewrote {path} (codecs visible)")
+    if scroll and "snapshots" in window.cards:
+        app.processEvents()
+        scroll.ensureWidgetVisible(window.cards["snapshots"], 16, 16)
+        app.processEvents()
+        pix = window.grab()
+        path = dest / "04c-addons-snapshots.png"
+        pix.save(str(path), "PNG")
+        print(f"wrote {path} (snapshots visible)")
+    if scroll and "nvidia" in window.cards:
+        app.processEvents()
+        scroll.ensureWidgetVisible(window.cards["nvidia"], 16, 16)
+        app.processEvents()
+        pix = window.grab()
+        path = dest / "04d-addons-nvidia-branches.png"
+        pix.save(str(path), "PNG")
+        print(f"wrote {path} (NVIDIA branches visible)")
+
+    # 4e/4f power profile manager: ASUS default (asusctl; clicking it ticks
+    # ASUS tools automatically), then ASUS tools kept but TuneD only
+    # (tuned-ppd) chosen instead, which turns asusd's profile switching off.
+    def setup_power(key: str):
+        window.show_all.setChecked(True)
+        window._rebuild_cards()
+        for card in window.cards.values():
+            card.set_checked(False)
+        if window.power_card is not None:
+            if key == "tuned-ppd" and "asusctl" in window.cards:
+                window.cards["asusctl"].set_checked(True)
+            window.power_card.buttons[key].click()
+
+    for name, key in (("04e-power-manager-asusctl", "asusctl"), ("04f-power-manager-tuned-ppd", "tuned-ppd")):
+        setup_power(key)
+        window.show_page_named("addons")
+        app.processEvents()
+        if scroll and window.power_card is not None:
+            scroll.ensureWidgetVisible(window.power_card, 16, 16)
+            app.processEvents()
+            # Scroll so the ASUS tools card (and its checkbox) is at the top.
+            bar = scroll.verticalScrollBar()
+            anchor = window.cards.get("asusctl", window.power_card)
+            bar.setValue(max(0, anchor.y() - 4))
+            app.processEvents()
+        pix = window.grab()
+        path = dest / f"{name}.png"
+        pix.save(str(path), "PNG")
+        print(f"wrote {path} (power manager: {key}; ids={window.selected_ids()})")
+
+    # 5 Secure Boot explanation
+    snap("05-nvidia-secureboot", "secureboot")
+
+    # 6 MOK password dialog, over the SB page
+    def setup_mok():
+        window.show_page_named("secureboot")
+
+    setup_mok()
+    dlg = MokDialog(window)
+    dlg.show()
+    app.processEvents()
+    # Grab the dialog itself, and a composite of the window if possible.
+    dlg.grab().save(str(dest / "06-mok-password.png"), "PNG")
+    print(f"wrote {dest / '06-mok-password.png'}")
+    dlg.hide()
+    dlg.wipe()
+    dlg.deleteLater()
+    app.processEvents()
+
+    # 7 progress
+    snap("07-progress", "progress")
+
+    # 8 offline
+    def setup_offline():
+        window._show_result(
+            "You're offline",
+            "No network connection was found, so nothing was installed and "
+            "no third-party repository was enabled. This window will appear "
+            "again on the next login, or you can open Liberalis Welcome from "
+            "the application menu when you're back online.",
+            kind="offline",
+            set_done=False,
+        )
+
+    snap("08-offline", "result", setup_offline)
+
+    # 9 error
+    def setup_error():
+        window._show_result(
+            "Install failed",
+            "See the log below. You can retry without losing the chance to run this on next login.\n\n"
+            "Failed:\n- package:akmod-nvidia",
+            kind="error",
+            set_done=False,
+            log="ERROR dnf install akmod-nvidia failed\nRESULT_FAIL package:akmod-nvidia\nDONE\n",
+        )
+
+    snap("09-error", "result", setup_error)
+
+    # 10 partial
+    def setup_partial():
+        window._show_result(
+            "Some items failed",
+            "See the log below. You can retry without losing the chance to run this on next login.\n\n"
+            "Succeeded:\n- package:ScopeBuddy\n\nFailed:\n- package:xonedo",
+            kind="partial",
+            set_done=False,
+            log="RESULT_OK package:ScopeBuddy\nRESULT_FAIL package:xonedo\nRESULT_PARTIAL One or more steps failed\nDONE\n",
+        )
+
+    snap("10-partial", "result", setup_partial)
+
+    # 11 success
+    def setup_done():
+        window._show_result(
+            "All done",
+            "The packages you selected were installed.\n\n"
+            "Succeeded:\n- package:asusctl\n- swap:ffmpeg\n- package:akmod-nvidia\n- nvidia-kmod:620.70.06\n\n"
+            "If you installed the NVIDIA driver, do not reboot until the log shows a "
+            "module version from 'modinfo -F version nvidia'. After reboot, if "
+            "Secure Boot is on, complete Enroll MOK at the blue screen.",
+            kind="ok",
+            set_done=False,
+            log="STATUS NVIDIA module version: 620.70.06\nRESULT_OK nvidia-kmod:620.70.06\nDONE\n",
+        )
+
+    snap("11-done", "result", setup_done)
+
+    # 12-14 CPU undervolt page: fresh (nothing chosen, disclaimer unticked),
+    # then disclaimer accepted with -10 chosen, then the after-apply note.
+    def setup_uv_fresh():
+        window._open_undervolt(standalone=True)
+        window.uv_accept.setChecked(False)
+        window.uv_group.setExclusive(False)
+        for rb in window.uv_buttons.values():
+            rb.setChecked(False)
+        window.uv_group.setExclusive(True)
+        window._sync_undervolt()
+
+    snap("12-undervolt", "undervolt", setup_uv_fresh)
+
+    def setup_uv_ready():
+        window._open_undervolt(standalone=True)
+        window.uv_accept.setChecked(True)
+        window.uv_buttons["undervolt-10"].setChecked(True)
+        window._sync_undervolt()
+
+    snap("13-undervolt-accepted", "undervolt", setup_uv_ready)
+
+    def setup_uv_done():
+        window._pending_ids = ["undervolt-10"]
+        window._show_result(
+            "All done",
+            "Done.\n\nSucceeded:\n- package:akmod-ryzen_smu\n- package:ryzenadj\n"
+            "- undervolt:-10\n\n" + UNDERVOLT["after_apply"],
+            kind="ok",
+            set_done=False,
+            log="STATUS Setting up the CPU undervolt (Curve Optimizer -10 counts)\n"
+                "ryzenadj --set-coall=0xFFFF6: Successfully set coall to 1048566\n"
+                "RESULT_OK undervolt:-10\nDONE\n",
+        )
+
+    snap("14-undervolt-done", "result", setup_uv_done)
+
+    # 15: an untested generation (Phoenix), with the untested warning.
+    # 16: configured and active, read from `liberalis-undervolt status --machine`
+    #     against a temporary state (fake boot id, fake last write).
+    import tempfile
+
+    saved = dict(os.environ)
+
+    def setup_uv_untested():
+        os.environ["LIBERALIS_WELCOME_CPU"] = "25:116"
+        os.environ["LIBERALIS_WELCOME_CPU_NAME"] = "AMD Ryzen 9 7940HS w/ Radeon 780M Graphics"
+        setup_uv_fresh()
+
+    snap("15-undervolt-untested", "undervolt", setup_uv_untested)
+    os.environ.clear()
+    os.environ.update(saved)
+
+    tmp = Path(tempfile.mkdtemp(prefix="lw-uv-shot-"))
+    (tmp / "state").mkdir()
+    (tmp / "undervolt.conf").write_text("CO_OFFSET=-10\n")
+    (tmp / "run.state").write_text("applied -10 (0xFFFF6)\n")
+    (tmp / "state" / "pending").write_text("")
+    (tmp / "state" / "last-apply").write_text(
+        "time=2026-11-15T08:02:11-06:00\nboot_id=shot\nmode=resume\noffset=-10\n"
+        "value=0xFFFF6\nrc=0\noutput=Successfully set coall to 1048566\n"
+        "generation=strixpoint\n"
+    )
+
+    def setup_uv_active():
+        os.environ.update({
+            "LIBERALIS_WELCOME_UNDERVOLT_CONF": str(tmp / "undervolt.conf"),
+            "LIBERALIS_WELCOME_UNDERVOLT_RUN_STATE": str(tmp / "run.state"),
+            "LIBERALIS_UNDERVOLT_STATE_DIR": str(tmp / "state"),
+            "LIBERALIS_UNDERVOLT_BOOT_ID": "shot",
+            "LIBERALIS_UNDERVOLT_NO_SYSTEMD": "1",
+            "LIBERALIS_UNDERVOLT_RYZENADJ": "/usr/bin/true",
+        })
+        setup_uv_fresh()
+
+    snap("16-undervolt-active", "undervolt", setup_uv_active)
+    os.environ.clear()
+    os.environ.update(saved)
+    shutil.rmtree(tmp, ignore_errors=True)
+
+    # ---- V1.1 screens ------------------------------------------------------
+    def grab_to(name: str, note: str = "") -> None:
+        app.processEvents()
+        pix = window.grab()
+        path = dest / f"{name}.png"
+        pix.save(str(path), "PNG")
+        print(f"wrote {path}{(' (' + note + ')') if note else ''}")
+
+    def fake_run(mode: str, lines: list[str], code: int) -> None:
+        window._mode = mode
+        window._log_buf = ""
+        window._partial = ""
+        window._helper_logfile = None
+        window._user_logfile = None
+        window._reboot_recommended = False
+        window._results_ok.clear()
+        window._results_fail.clear()
+        window.log.clear()
+        window.feed_output("\n".join(lines) + "\n")
+        window.finish_mode(code)
+
+    # 00 update page, then after an update that brought a new kernel.
+    snap("00-update", "update")
+    fake_run("upgrade", [
+        "LOGFILE /var/log/liberalis-welcome/upgrade-20261115-081502-2211.log",
+        "STATUS Snapshots are on: dnf takes a before/after snapshot automatically",
+        "STATUS Running: dnf5 upgrade --refresh -y (this can take a while)",
+        "Upgrading: kernel-core 7.3.3-300.fc45 ... 412 packages",
+        "RESULT_OK upgrade",
+        "STATUS A new kernel (7.3.3-300.fc45.x86_64) was installed; you are running 7.2.4-300.fc45.x86_64",
+        "REBOOT_RECOMMENDED",
+        "DONE",
+    ], 0)
+    grab_to("00b-update-done", "after dnf upgrade, restart offered")
+    window._update_done = False
+    window.update_btn.setText("Update now (recommended)")
+    window.update_skip.show()
+    window.reboot_btn.hide()
+    window.update_status.hide()
+    window.update_log_row.hide()
+
+    # 02b/02c basics: hostname, browser picker (Mainstream / Privacy), LibreOffice.
+    def setup_basics():
+        window.hostname_edit.setText("Zephyrus G14")
+        for bid in ("browser-brave", "browser-librewolf"):
+            window.browser_checks[bid].setChecked(True)
+        window.remove_firefox.setChecked(True)
+        window.libreoffice_check.setChecked(True)
+
+    snap("02b-basics", "basics", setup_basics)
+    bscroll = window.page_basics.findChild(QScrollArea)
+    if bscroll:
+        bscroll.ensureWidgetVisible(window.browser_checks["browser-ungoogled"], 16, 16)
+        grab_to("02c-basics-browsers", "privacy browsers + LibreOffice")
+        for cb in window.browser_checks.values():
+            if cb.isEnabled():
+                cb.setChecked(False)
+        window.browser_checks["browser-zen"].setChecked(True)
+        window.default_browser.setChecked(True)
+        bscroll.ensureWidgetVisible(window.default_browser, 16, 16)
+        grab_to("02d-basics-one-browser-default", "one browser + make default")
+        # 02e V1.2: Bluetooth at boot (default off), switched on.
+        window._orig_bt_boot = False
+        window.bt_boot_check.setChecked(True)
+        window._sync_bluetooth()
+        bscroll.ensureWidgetVisible(window.bt_boot_hint, 16, 16)
+        grab_to("02e-basics-bluetooth", "Bluetooth at boot switched on")
+        window.bt_boot_check.setChecked(False)
+        bscroll.verticalScrollBar().setValue(0)
+
+    # 03b addons with the dGPU switched off in firmware (fake sysfs).
+    import tempfile as _tf
+    saved_env = dict(os.environ)
+    fake = Path(_tf.mkdtemp(prefix="lw-dgpu-"))
+    attr = fake / "sys/class/firmware-attributes/asus-armoury/attributes/dgpu_disable"
+    attr.mkdir(parents=True)
+    (attr / "current_value").write_text("1\n")
+    os.environ["LIBERALIS_WELCOME_SYSFS_ROOT"] = str(fake)
+    os.environ["LIBERALIS_WELCOME_PCI_VENDORS"] = "1002"
+
+    def setup_dgpu():
+        window.show_all.setChecked(False)
+        window._rebuild_cards()
+
+    snap("03b-addons-dgpu-off", "addons", setup_dgpu)
+    os.environ.clear()
+    os.environ.update(saved_env)
+    shutil.rmtree(fake, ignore_errors=True)
+
+    # 04g Aura magenta under the ASUS tools / power cards.
+    def setup_aura():
+        window.show_all.setChecked(True)
+        window._rebuild_cards()
+        for card in window.cards.values():
+            card.set_checked(False)
+        if window.aura_check is not None:
+            window.aura_check.setChecked(True)
+
+    snap("04g-addons-aura", "addons", setup_aura)
+    scroll2 = window.page_addons.findChild(QScrollArea)
+    if scroll2 and window.aura_check is not None:
+        scroll2.ensureWidgetVisible(window.aura_check, 16, 120)
+        grab_to("04g-addons-aura", f"aura visible; ids={window.selected_ids()}")
+
+    # 04h experimental OGC kernel card (gate file present, Secure Boot off).
+    gate = Path(_tf.mkdtemp(prefix="lw-ogc-")) / "ogc-kernel"
+    gate.write_text("")
+    os.environ["LIBERALIS_WELCOME_OGC_GATE"] = str(gate)
+    os.environ["LIBERALIS_WELCOME_SECURE_BOOT"] = "disabled"
+
+    def setup_ogc():
+        window.show_all.setChecked(True)
+        window._rebuild_cards()
+
+    snap("04h-addons-ogc-unlocked", "addons", setup_ogc)
+    if scroll2 and window.ogc_check is not None:
+        scroll2.ensureWidgetVisible(window.ogc_check, 16, 260)
+        grab_to("04h-addons-ogc-unlocked", "OGC card (unlocked for the test)")
+    os.environ.clear()
+    os.environ.update(saved_env)
+    shutil.rmtree(gate.parent, ignore_errors=True)
+    window._rebuild_cards()
+
+    # 04i V1.2.2: the Liberalis Power card that replaced the dGPU cutoff and
+    # CPU undervolt items in Optional add-ons.
+    def setup_power_app():
+        window.show_all.setChecked(False)
+        window._rebuild_cards()
+        for card in window.cards.values():
+            card.set_checked(False)
+        if window.aura_check is not None:
+            window.aura_check.setChecked(False)
+
+    snap("04i-addons-liberalis-power", "addons", setup_power_app)
+    window._rebuild_cards()
+
+    # 09b a Terra run where Cardwire fails but the others finish (V1.1 fix),
+    # with the first error at the top and Copy / Open log.
+    window._return_page = window.page_addons
+    window._pending_ids = ["asusctl", "cardwire", "xonedo"]
+    fake_run("install", [
+        "LOGFILE /var/log/liberalis-welcome/install-20261115-082210-3120.log",
+        "STATUS --- ASUS tools (asusctl) ---",
+        "RESULT_OK package:asusctl",
+        "RESULT_OK package:asusctl-rog-gui",
+        "STATUS asusd.service is 'static' (it cannot be enabled; it is started automatically). Starting it now.",
+        "RESULT_OK service:asusd.service (running; starts automatically at boot)",
+        "RESULT_OK service:asus-shutdown.service",
+        "STATUS --- Cardwire (GPU switching) ---",
+        "STATUS Running: dnf swap switcheroo-control cardwire",
+        "\x1b[1mProblem:\x1b[0m package cardwire-0.12.3-3.fc45.x86_64 from terra requires bpftool, but none of the providers can be installed",
+        "RESULT_FAIL package:cardwire",
+        "RESULT_FAIL package:cardwire-gui (skipped: cardwire not installed)",
+        "RESULT_FAIL service:cardwired.service (cardwire not installed)",
+        "STATUS Option 'cardwire' had a problem; continuing with the others",
+        "STATUS --- xonedo (Xbox wireless) ---",
+        "RESULT_OK package:xonedo",
+        "RESULT_PARTIAL One or more steps failed; the others finished. See the log.",
+        "DONE",
+    ], 3)
+    grab_to("09b-partial-first-error", "first error on top + log buttons")
+
+    # 17/18: undervolt page after Apply (V1.1: stays open), then after Verify.
+    tmp2 = Path(_tf.mkdtemp(prefix="lw-uv-shot2-"))
+    (tmp2 / "state").mkdir()
+    (tmp2 / "undervolt.conf").write_text("CO_OFFSET=-10\n")
+    (tmp2 / "run.state").write_text("applied -10 (0xFFFF6)\n")
+    (tmp2 / "state" / "pending").write_text("")
+    (tmp2 / "state" / "last-apply").write_text(
+        "time=2026-11-15T08:30:02-06:00\nboot_id=shot\nmode=apply\noffset=-10\n"
+        "value=0xFFFF6\nrc=0\noutput=Successfully set coall to 1048566\n"
+        "generation=strixpoint\n"
+    )
+    os.environ.update({
+        "LIBERALIS_WELCOME_UNDERVOLT_CONF": str(tmp2 / "undervolt.conf"),
+        "LIBERALIS_WELCOME_UNDERVOLT_RUN_STATE": str(tmp2 / "run.state"),
+        "LIBERALIS_UNDERVOLT_STATE_DIR": str(tmp2 / "state"),
+        "LIBERALIS_UNDERVOLT_BOOT_ID": "shot",
+        "LIBERALIS_UNDERVOLT_NO_SYSTEMD": "1",
+        "LIBERALIS_UNDERVOLT_RYZENADJ": "/usr/bin/true",
+    })
+    window._open_undervolt(standalone=True)
+    window._return_page = window.page_undervolt
+    window._pending_ids = ["undervolt-10"]
+    fake_run("install", [
+        "LOGFILE /var/log/liberalis-welcome/install-20261115-083001-3377.log",
+        "STATUS Setting up the CPU undervolt (Curve Optimizer -10 counts)",
+        "RESULT_OK package:akmod-ryzen_smu",
+        "RESULT_OK package:ryzenadj",
+        "RESULT_OK undervolt:-10",
+        "DONE",
+    ], 0)
+    grab_to("17-undervolt-after-apply", "stays on the undervolt page")
+    fake_run("verify", [
+        "LOGFILE /var/log/liberalis-welcome/verify-undervolt-20261115-083110-3402.log",
+        "Generation:     Strix Point (Ryzen AI 300) (tested)",
+        "RyzenAdj sees:  STRIXPOINT (ryzenadj -i exit 0)",
+        "SMU interface:  0x0000004c",
+        "PM table:       readable (version 0x5d0008)",
+        "CO read-back:   not possible (write-only; no SMU getter in RyzenAdj or ryzen_smu)",
+        "Active now:     YES: the SMU accepted --set-coall=0xFFFF6 at 2026-11-15T08:30:02-06:00 (apply)",
+        "Boot safety:    armed",
+        "DONE",
+    ], 0)
+    grab_to("18-undervolt-verify", "Verify output")
+    os.environ.clear()
+    os.environ.update(saved_env)
+    shutil.rmtree(tmp2, ignore_errors=True)
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    p = argparse.ArgumentParser(description="First-boot opt-in setup for LiberalisOS")
+    p.add_argument("--autostart", action="store_true", help="Exit quietly if already done, or if this is a live session")
+    p.add_argument("--force", action="store_true", help="Show even if the done flag is set")
+    p.add_argument("--dry-run", action="store_true", help="Call the helper with --dry-run (no pkexec, no changes)")
+    p.add_argument("--screenshot-dir", type=Path, default=None, help="Write a PNG of each screen and exit")
+    p.add_argument("--undervolt", action="store_true",
+                   help="Open the CPU undervolt page directly (works after first-login setup is done)")
+    return p.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv if argv is not None else sys.argv[1:])
+
+    if args.autostart and not args.force and not args.screenshot_dir:
+        if done_flag_path().is_file():
+            return 0
+        if is_live_session():
+            return 0
+
+    app = QApplication(sys.argv)
+    app.setApplicationName("Liberalis Welcome")
+    app.setOrganizationName("LiberalisOS")
+    apply_theme(app)
+
+    window = WelcomeWindow(args)
+    if args.screenshot_dir:
+        window.show()
+        app.processEvents()
+        take_screenshots(window, args.screenshot_dir)
+        return 0
+
+    window.show()
+    return app.exec()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

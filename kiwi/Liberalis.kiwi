@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  LiberalisOS: KIWI image description (SKETCH, untested build)
+
+  Forked from Fedora's releng/kiwi-descriptions, branch f45
+  (https://forge.fedoraproject.org/releng/kiwi-descriptions, GPL-3.0-or-later).
+  The vendored upstream files are listed in PROVENANCE.md. Liberalis additions
+  live in liberalis/.
+
+  Profiles to build (image type "iso"):
+    KDE-Live         vanilla V1: Fedora repos only (default)
+    KDE-ASUS-Live    V1 + Terra repo + asusctl / ROG Control Center (OGC upstream)
+    GNOME-Live       vanilla V1 on GNOME (Workstation package set)
+    GNOME-ASUS-Live  GNOME + ASUS tooling
+
+  Build: see README.md (./build.sh KDE-Live). Run ./prepare.sh first; it
+  assembles root/ and config.sh from upstream + ../branding/rootfs.
+-->
+<image schemaversion="7.4" name="Liberalis" displayname="LiberalisOS">
+	<description type="system">
+		<author>LiberalisOS project</author>
+		<contact>hello@liberalislinux.org</contact>
+		<specification>LiberalisOS, a desktop/gaming system built from Fedora Linux 45 packages</specification>
+	</description>
+	<preferences>
+		<!-- Liberalis version = Fedora release it tracks (ISO volume ID / file name). -->
+		<version>45</version>
+		<packagemanager>dnf5</packagemanager>
+		<locale>en_US</locale>
+		<keytable>us</keytable>
+		<timezone>UTC</timezone>
+		<!-- Fedora release the packages come from: drives $releasever -->
+		<release-version>45</release-version>
+	</preferences>
+
+	<!-- Fedora repositories (vendored, unmodified) -->
+	<include from="this://./repositories/core.xml"/>
+	<!-- Terra repository, only for the *-ASUS-* profiles -->
+	<include from="this://./liberalis/terra.xml"/>
+
+	<!-- Fedora building blocks (vendored; liveinstall.xml carries one patch) -->
+	<include from="this://./components/common.xml"/>
+	<include from="this://./components/boot.xml"/>
+	<include from="this://./components/desktops/common.xml"/>
+	<include from="this://./components/desktops/kde.xml"/>
+	<include from="this://./components/desktops/gnome.xml"/>
+	<include from="this://./components/liveinstall.xml"/>
+	<include from="this://./components/users.xml"/>
+
+	<!-- Liberalis profiles, packages and branding -->
+	<include from="this://./liberalis/liberalis.xml"/>
+
+	<packages type="bootstrap">
+		<package name="filesystem"/>
+	</packages>
+</image>

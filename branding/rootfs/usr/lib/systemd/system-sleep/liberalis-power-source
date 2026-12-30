@@ -1,0 +1,21 @@
+#!/bin/sh
+# systemd-sleep hook.
+# pre:  V1.2.1 dGPU battery cutoff: on AC, make sure the NVIDIA GPU is on
+#       before sleeping (does nothing unless the cutoff switched it off).
+# post: the charger may have been plugged in or pulled while the laptop
+#       slept, so re-check the power source after resume (V1.2.5: the
+#       dGPU cut itself waits ~20 s after resume).
+case "$1" in
+    pre)
+        if [ -x /usr/libexec/liberalis/liberalis-dgpu-cutoff ]; then
+            /usr/libexec/liberalis/liberalis-dgpu-cutoff sleep-pre >/dev/null 2>&1 || true
+        fi
+        ;;
+    post)
+        # V1.2.5: remember when we resumed, so a battery cut waits ~20 s
+        # (liberalis-dgpu-resume.timer) instead of racing asusd and the firmware.
+        mkdir -p /run/liberalis-power 2>/dev/null && date +%s >/run/liberalis-power/resumed-at 2>/dev/null || true
+        systemctl --no-block start liberalis-power-source.service >/dev/null 2>&1 || true
+        ;;
+esac
+exit 0

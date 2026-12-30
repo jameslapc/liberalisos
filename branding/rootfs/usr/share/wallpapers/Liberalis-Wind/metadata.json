@@ -1,0 +1,12 @@
+{
+  "KPlugin": {
+    "Id": "Liberalis-Wind",
+    "Name": "Liberalis Wind",
+    "Authors": [
+      {
+        "Name": "LiberalisOS project"
+      }
+    ],
+    "License": "CC-BY-SA-4.0"
+  }
+}

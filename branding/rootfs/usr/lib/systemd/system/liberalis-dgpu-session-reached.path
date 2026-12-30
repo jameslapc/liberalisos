@@ -1,0 +1,15 @@
+[Unit]
+Description=Liberalis: desktop session reached (clear the dGPU boot watch)
+Documentation=file:///usr/share/doc/liberalis/TESTING-V1.2.4.md
+# Skip on a VM or any machine without the ASUS dGPU firmware switch
+# (no errors, no failed units). The files stay installed.
+ConditionPathExists=/sys/class/firmware-attributes/asus-armoury/attributes/dgpu_disable
+
+[Path]
+# Autostart writes this file once the user session is up. Do not use
+# PathExists: the file may be created empty at boot by the cutoff service.
+PathModified=/run/liberalis-power/session-reached
+PathChanged=/run/liberalis-power/session-reached
+
+[Install]
+WantedBy=multi-user.target

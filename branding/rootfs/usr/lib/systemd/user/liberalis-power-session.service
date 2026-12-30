@@ -1,0 +1,14 @@
+[Unit]
+Description=Liberalis battery/AC session tweaks (pause Baloo on battery, optional 60 Hz)
+Documentation=file:///usr/share/doc/liberalis-release/RELEASE-NOTES.md
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/libexec/liberalis/liberalis-power-session
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=graphical-session.target

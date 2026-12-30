@@ -1,0 +1,17 @@
+# Liberalis kernel repo - TEMPLATE, NOT A REAL REPO YET (V1.1).
+# TODO(liberalis): create the repo (self-hosted or a COPR mirror), then
+# replace the placeholder URL below.
+# The RPMs in it are Fedora's own kernel builds, copied byte-for-byte from
+# Koji/Bodhi after they pass scripts/kernel-gate-test.sh. They keep Fedora's
+# GPG signature, so gpgcheck uses Fedora's key and anyone can verify the
+# kernel is unmodified Fedora: only the timing changes. See
+# docs/kernel-staggering.md.
+[liberalis-kernel]
+name=LiberalisOS $releasever - staggered kernels
+baseurl=https://example.invalid/liberalis/kernel/fedora-$releasever-$basearch/
+enabled=0
+gpgcheck=1
+repo_gpgcheck=0
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-fedora-$releasever-$basearch
+includepkgs=kernel,kernel-core,kernel-modules,kernel-modules-core,kernel-modules-extra,kernel-modules-internal,kernel-devel,kernel-devel-matched,kernel-uki-virt,kernel-uki-virt-addons
+skip_if_unavailable=True

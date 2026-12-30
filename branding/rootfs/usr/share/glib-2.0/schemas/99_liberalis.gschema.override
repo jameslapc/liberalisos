@@ -1,0 +1,9 @@
+# Default wallpaper when the GNOME/Workstation base is used (harmless on KDE).
+[org.gnome.desktop.background]
+picture-uri='file:///usr/share/backgrounds/liberalis/liberalis-dark-3840x2160.png'
+picture-uri-dark='file:///usr/share/backgrounds/liberalis/liberalis-dark-3840x2160.png'
+primary-color='#151515'
+
+[org.gnome.desktop.screensaver]
+picture-uri='file:///usr/share/backgrounds/liberalis/liberalis-dark-3840x2160.png'
+primary-color='#151515'

@@ -1,0 +1,92 @@
+#!/bin/sh
+# Remove Fedora-specific bits from the Anaconda Web UI bundle (anaconda-webui 90,
+# Fedora 45). None of these has a config option or an os-release key; they are
+# literal strings in /usr/share/cockpit/anaconda-webui/index.js.gz (cockpit
+# serves the .gz directly; there is no plain index.js).
+#
+#  1. Post-install "Send us feedback" link: discussion.fedoraproject.org/tag/anaconda
+#     -> https://liberalislinux.org/ (2x), plus our QR code. If it can't be
+#     patched, the box is hidden with CSS instead (never a Fedora link).
+#  2. "Reinstall Fedora" storage option (scenario "home-reuse", plus its
+#     Fedora+Windows variant): both checks are `os-name.includes("Fedora")`
+#     (exactly 2 in the bundle). They are changed to a string no OS name
+#     contains, so the option is always hidden, the same as on a disk without
+#     Fedora. "Use free space", "Use entire disk" and "Mount point
+#     assignment" are untouched. Not done with CSS: the option is first in the
+#     list and becomes the DEFAULT when available, so hiding it visually could
+#     leave it selected.
+#  3. Two visible strings: "Welcome to Fedora Linux" (language page title) and
+#     "Fedora linux requires at least $0 of disk space." (storage sidebar).
+#     These are gettext msgids, so they show in English in every language.
+# (The Red Hat Bugzilla "Report issue" UI is removed by CSS in
+#  /usr/share/cockpit/branding/liberalis/branding.css, not here.)
+#
+# Every change is an exact literal replace that only runs if the old string
+# occurs the expected number of times. Otherwise it is skipped with a
+# warning, so a future anaconda-webui can't be half-patched. Idempotent;
+# always exits 0. Only matters in the live image (the installer runs there).
+#
+# PLACEHOLDER URL: https://liberalislinux.org/ until the project's GitHub
+# exists. Change it here, in branding.css, and regenerate
+# /usr/share/liberalis/anaconda-webui/qr-code-feedback.svg together.
+set -u
+W=/usr/share/cockpit/anaconda-webui
+JS=$W/index.js.gz
+QR_SRC=/usr/share/liberalis/anaconda-webui/qr-code-feedback.svg
+CSS=/usr/share/cockpit/branding/liberalis/branding.css
+NEW_URL='https://liberalislinux.org/'
+HIDE_MARK='/* liberalis: feedback box hidden (bundle patch not applicable) */'
+
+[ -f "$JS" ] || { echo "anaconda-webui not installed, nothing to do"; exit 0; }
+command -v python3 >/dev/null 2>&1 || { echo "warning: python3 missing, anaconda-webui not patched" >&2; exit 0; }
+
+python3 - "$JS" "$NEW_URL" <<'PY' || echo "warning: anaconda-webui patch step failed; bundle left as it was" >&2
+import gzip, os, sys, tempfile
+path, new_url = sys.argv[1], sys.argv[2]
+# (description, old, new, expected count of old)
+PATCHES = [
+    ("feedback link", 'https://discussion.fedoraproject.org/tag/anaconda', new_url, 2),
+    ("Reinstall Fedora option", '["os-name"].v.includes("Fedora")',
+     '["os-name"].v.includes("Fedora (option disabled by Liberalis)")', 2),
+    ("language page title", '"Welcome to Fedora Linux"', '"Welcome to LiberalisOS"', 1),
+    ("disk space hint", '"Fedora linux requires at least $0 of disk space."',
+     '"LiberalisOS requires at least $0 of disk space."', 1),
+]
+with gzip.open(path, "rt", encoding="utf-8") as f:
+    js = f.read()
+orig = js
+for desc, old, new, want in PATCHES:
+    n_old, n_new = js.count(old), js.count(new)
+    if n_old == 0 and n_new >= 1:
+        print("anaconda-webui: %s already patched" % desc)
+    elif n_old == want:
+        js = js.replace(old, new)
+        print("anaconda-webui: %s patched (%d)" % (desc, want))
+    else:
+        print("warning: anaconda-webui: %s: found %d, expected %d; skipped" % (desc, n_old, want), file=sys.stderr)
+if js != orig:
+    d = os.path.dirname(path)
+    fd, tmp = tempfile.mkstemp(prefix=".index.js.gz.", dir=d)
+    try:
+        with os.fdopen(fd, "wb") as raw, gzip.GzipFile(fileobj=raw, mode="wb", compresslevel=9, mtime=0) as g:
+            g.write(js.encode("utf-8"))
+        with gzip.open(tmp, "rt", encoding="utf-8") as f:
+            assert f.read() == js
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    except Exception:
+        os.unlink(tmp)
+        raise
+PY
+
+# Feedback box: the QR code follows the link; if the link isn't ours, hide the box.
+if zcat "$JS" | grep -qF "$NEW_URL"; then
+    if [ -f "$QR_SRC" ] && ! cmp -s "$QR_SRC" "$W/qr-code-feedback.svg"; then
+        cp -f "$QR_SRC" "$W/qr-code-feedback.svg" && chmod 0644 "$W/qr-code-feedback.svg"
+    fi
+elif [ -f "$CSS" ] && ! grep -qF "$HIDE_MARK" "$CSS"; then
+    printf '\n%s\n.anaconda .feedback-section { display: none !important; }\n' "$HIDE_MARK" >> "$CSS"
+    echo "warning: feedback link not patched; feedback box hidden instead" >&2
+fi
+command -v restorecon >/dev/null 2>&1 && restorecon -R "$W" "$CSS" 2>/dev/null
+exit 0
