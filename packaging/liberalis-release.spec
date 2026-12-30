@@ -20,7 +20,7 @@ Name:           liberalis-release
 Version:        45
 Release:        0.1%{?dist}
 Summary:        LiberalisOS release files
-License:        MIT
+License:        GPL-3.0-or-later
 URL:            https://liberalislinux.org/
 Source0:        liberalis-branding-%{version}.tar.gz
 BuildArch:      noarch
@@ -42,8 +42,7 @@ profiles, first-boot GRUB theme service, release notes and trademark notices.
 
 %package -n liberalis-logos
 Summary:        LiberalisOS artwork
-# OPEN QUESTION: license for the logo/wallpaper art (CC-BY-SA-4.0 is a common choice)
-License:        CC-BY-SA-4.0
+License:        GPL-3.0-or-later
 
 %description -n liberalis-logos
 Logos, icons, wallpapers, Anaconda pixmaps and the GRUB theme for LiberalisOS.

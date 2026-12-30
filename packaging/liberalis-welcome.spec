@@ -4,7 +4,7 @@ Name:           liberalis-welcome
 Version:        1.2.3
 Release:        0.1%{?dist}
 Summary:        First-boot opt-in setup for LiberalisOS
-License:        MIT
+License:        GPL-3.0-or-later
 URL:            https://liberalislinux.org/
 # Source is the welcome/ tree in the Liberalis kickstart project.
 BuildArch:      noarch

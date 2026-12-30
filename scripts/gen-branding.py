@@ -232,7 +232,7 @@ def main(argv=None):
         (FS / "usr/share/wallpapers/Liberalis/metadata.json").write_text(json.dumps({
             "KPlugin": {"Id": "Liberalis", "Name": "Liberalis",
                         "Authors": [{"Name": "LiberalisOS project"}],
-                        "License": "CC-BY-SA-4.0"}}, indent=2) + "\n")
+                        "License": "GPL-3.0-or-later"}}, indent=2) + "\n")
 
     # ---------- anaconda (GTK UI) pixmaps ----------
     ap = FS / "usr/share/anaconda/pixmaps/liberalis"

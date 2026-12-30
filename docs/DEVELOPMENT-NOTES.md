@@ -448,7 +448,7 @@ is idempotent, and the GRUB defaults edits work.
     later?
 12. **Final art.** The wallpaper, GRUB background and installer pixmaps are
     generated placeholders. Do you want real art? And what license for the art
-    (the draft spec says CC-BY-SA-4.0)?
+    (now GPL-3.0-or-later, same as the rest of LiberalisOS)?
 13. **GRUB menu visibility.** Always show the themed menu
     (`menu_auto_hide = False` in the Anaconda profile), or keep Fedora's
     hidden-menu behavior?
