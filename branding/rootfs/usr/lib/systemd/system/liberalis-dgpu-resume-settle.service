@@ -21,7 +21,8 @@ Type=oneshot
 ExecStart=/usr/libexec/liberalis/liberalis-dgpu-cutoff resume-settle
 # Waits at most 180 s awake (job timeouts do not count suspended time),
 # then a 30 s lock wait and the worst-case cut (~4 min; normal under 10 s).
-TimeoutStartSec=480
+# 15 min is a last-resort systemd backstop, never reached in a normal worst case.
+TimeoutStartSec=900
 # Same as the pre-shutdown unit: while waiting it exits at once on SIGTERM;
 # during a cut the EXIT trap needs at most ~30 s. terminate, not Fedora's
 # abort, so a stuck stop is not turned into a coredump.

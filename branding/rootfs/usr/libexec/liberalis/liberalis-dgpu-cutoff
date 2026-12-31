@@ -464,6 +464,18 @@ defer_cut_after_resume() {
     fi
 }
 
+settle_uptime() {  # integer seconds from /proc/uptime (monotonic; excludes suspend)
+    local u
+    u=$(awk '{printf "%d", $1}' /proc/uptime 2>/dev/null || true)
+    case "$u" in ''|*[!0-9]*) printf '0' ;; *) printf '%s' "$u" ;; esac
+}
+settle_elapsed() {  # <start uptime seconds>
+    local now e
+    now=$(settle_uptime)
+    e=$((now - $1))
+    [ "$e" -ge 0 ] 2>/dev/null || e=0
+    printf '%s' "$e"
+}
 settle_conf() {  # <ENV suffix> <power.conf key> <default>: a whole number of seconds
     local v
     v=$(printenv "LIBERALIS_DGPU_$1" 2>/dev/null || true)
@@ -510,20 +522,22 @@ settle_cancel() {  # 0 (and logged) = stop waiting: AC back, cutoff off, or shut
     return 1
 }
 # V1.2.6.4: liberalis-dgpu-resume-settle.service. Waits WITHOUT the lock,
-# counting awake seconds (a suspend freezes us; realtime would jump), then
-# takes the lock, re-checks everything and cuts like apply.
+# bounding the wait by elapsed /proc/uptime seconds (monotonic; a suspend
+# does not advance that clock), then takes the lock, re-checks everything
+# and cuts like apply.
 resume_settle() {
-    local i=0 max soft stale min poll start_tok tok last_ra ra now age hard soft_why busy
-    local hard_ok_at="" marker_age=0 prev_marker=0 last_msg="" msg="" rc=0
+    local i=0 max soft stale min poll start start_tok tok last_ra ra now age hard soft_why busy
+    local hard_ok_at="" marker_start="" marker_age=0 marker_seen=0 prev_marker=0 last_msg="" msg="" rc=0 elapsed=0
     max=$(settle_conf SETTLE_MAX DGPU_SETTLE_MAX 180)
     soft=$(settle_conf SETTLE_SOFT_MAX DGPU_SETTLE_SOFT_MAX 60)
     stale=$(settle_conf SLEEP_MARK_STALE DGPU_SLEEP_MARK_STALE 60)
     poll=$(settle_conf SETTLE_SLEEP DGPU_SETTLE_SLEEP 1)
     min=$(settle_min)
+    start=$(settle_uptime)
     # A marker already present now belongs to the resume whose post hook has
     # not run yet (udev beat it). A marker with any other token is a new suspend.
     start_tok=$(sleep_token)
-    in_sleep_window && prev_marker=1
+    if in_sleep_window; then prev_marker=1; marker_seen=1; fi
     last_ra=$(resumed_at)
     log "resume-settle: waiting for the system to settle (>= ${min}s after resume, no sleep starting, asusd/NVIDIA services idle, internal panel on; at most ${max}s)"
     while :; do
@@ -531,6 +545,7 @@ resume_settle() {
             "$LIBERALIS_DGPU_TEST_SETTLE_STEP" "$i" || true
         fi
         settle_cancel && return 0
+        elapsed=$(settle_elapsed "$start")
         if in_sleep_window; then
             tok=$(sleep_token)
             if [ "$prev_marker" = 0 ] || [ "$tok" != "$start_tok" ]; then
@@ -540,42 +555,47 @@ resume_settle() {
                 # not exit and rely on being started again).
                 log "resume-settle: cancelled (suspending); waiting again after the next resume"
                 remember "resume-settle cancelled: suspending (waits again after resume)"
-                start_tok=$tok; prev_marker=1; marker_age=0; hard_ok_at=""; i=0; last_msg=""
+                start_tok=$tok; prev_marker=1; marker_seen=1; marker_age=0; marker_start=""; hard_ok_at=""; i=0; last_msg=""
+                start=$(settle_uptime); elapsed=0
             fi
-            marker_age=$((marker_age + 1))
+            marker_seen=1
+            [ -n "$marker_start" ] || marker_start=$(settle_uptime)
+            marker_age=$(settle_elapsed "$marker_start")
             if [ "$marker_age" -gt "$stale" ]; then
                 log "WARNING resume-settle: the sleep marker is still there after ${stale}s awake (did the post-resume hook run?); ignoring it"
                 rm -f "$SLEEPING"
-                prev_marker=0; start_tok=""
+                prev_marker=0; start_tok=""; marker_start=""
             fi
         else
-            prev_marker=0; start_tok=""
+            # Keep marker_age until the resumed-at check: a post hook that
+            # just cleared the marker is this resume, not a missed re-sleep.
+            prev_marker=0; start_tok=""; marker_start=""
         fi
         ra=$(resumed_at)
         if [ "$ra" != "$last_ra" ]; then
             # Expected once: the post hook of this resume wrote it. If no
             # marker was seen at the last poll, we slept again in between
             # (frozen before our next poll): start the wait again.
-            [ "$marker_age" = 0 ] && [ "$i" -gt 0 ] && log "resume-settle: the system slept again during the wait; waiting again from the new resume"
-            last_ra=$ra; hard_ok_at=""; marker_age=0
+            [ "$marker_seen" = 0 ] && [ "$i" -gt 0 ] && log "resume-settle: the system slept again during the wait; waiting again from the new resume"
+            last_ra=$ra; hard_ok_at=""; marker_age=0; marker_start=""; marker_seen=0
         fi
         hard=""
         if in_sleep_window; then
             hard="resume not finished yet (sleep hook marker present)"
         elif [ -n "$ra" ]; then
             now=$(date +%s); age=$((now - ra))
-            [ "$age" -ge 0 ] || age=$i   # clock stepped backwards: count our own awake seconds
+            [ "$age" -ge 0 ] || age=$elapsed   # clock stepped backwards: count our own awake seconds
             [ "$age" -lt "$min" ] && hard="${age}s since resume (need ${min}s)"
-        elif [ "$i" -lt "$min" ]; then
-            hard="${i}s awake (need ${min}s)"
+        elif [ "$elapsed" -lt "$min" ]; then
+            hard="${elapsed}s awake (need ${min}s)"
         fi
         if [ -z "$hard" ]; then
-            [ -n "$hard_ok_at" ] || hard_ok_at=$i
+            [ -n "$hard_ok_at" ] || hard_ok_at=$(settle_uptime)
             busy=$(settle_units_busy)
             soft_why=$busy
             panel_lit || soft_why="${soft_why:+$soft_why, }internal panel not on yet"
             [ -z "$soft_why" ] && break
-            if [ $((i - hard_ok_at)) -ge "$soft" ]; then
+            if [ "$(settle_elapsed "$hard_ok_at")" -ge "$soft" ]; then
                 log "resume-settle: still waiting on: $soft_why after ${soft}s; cutting anyway (no sleep starting, ${min}s since resume, on battery)"
                 break
             fi
@@ -584,7 +604,7 @@ resume_settle() {
             hard_ok_at=""
             msg="waiting: $hard"
         fi
-        if [ "$i" -ge "$max" ]; then
+        if [ "$elapsed" -ge "$max" ]; then
             log "resume-settle: not settled after ${max}s ($msg); handing over to the 3-minute retry"
             retry_later "the system had not settled ${max}s after resume"
             return 0
@@ -594,7 +614,8 @@ resume_settle() {
         [ "$poll" -gt 0 ] && sleep "$poll"
         i=$((i + 1))
     done
-    log "resume-settle: settled after ${i}s of waiting"
+    elapsed=$(settle_elapsed "$start")
+    log "resume-settle: settled after ${elapsed}s of waiting"
     dgpu_lock 30
     # Under the lock (sleep-pre takes the same lock before every suspend).
     settle_cancel && return 0

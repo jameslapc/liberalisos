@@ -103,7 +103,7 @@ grep -qx 'ExecStart=/usr/libexec/liberalis/liberalis-dgpu-cutoff resume-settle' 
   && ok "settle unit: oneshot, resume-settle, not enabled at boot" || bad "unit basics"
 grep -qx 'After=asusd.service liberalis-dgpu-cutoff.service' "$UNIT" \
   && ok "settle unit ordered like the retry unit (stopped before the cutoff ExecStop at shutdown)" || bad "unit ordering"
-grep -q 'TimeoutStopFailureMode=terminate' "$UNIT" && grep -q 'TimeoutStartSec=480' "$UNIT" \
+grep -q 'TimeoutStopFailureMode=terminate' "$UNIT" && grep -q 'TimeoutStartSec=900' "$UNIT" \
   && ok "settle unit timeouts" || bad "unit timeouts"
 sh -n "$HOOK" && ok "sleep hook passes sh -n" || bad "hook syntax"
 pre_l=$(grep -n '>/run/liberalis-power/sleeping' "$HOOK" | head -n1 | cut -d: -f1); sp_l=$(grep -n 'cutoff sleep-pre' "$HOOK" | cut -d: -f1)
