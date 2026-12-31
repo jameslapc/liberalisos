@@ -52,16 +52,28 @@ session_set() {  # KEY VALUE
 row() { printf '  %-28s %s\n' "$1" "$2"; }
 
 
-# Hotfixes installed under /var/lib/liberalis/hotfix-*/applied (V1.2.6.1+).
-# Test hook: LIBERALIS_HOTFIX_ROOT.
+# Hotfixes folded into this image (/usr/lib/liberalis/included-hotfixes) and
+# laptop-installed stamps under /var/lib/liberalis/hotfix-*/applied (V1.2.6.1+).
+# Test hooks: LIBERALIS_HOTFIX_ROOT, LIBERALIS_INCLUDED_HOTFIXES.
 lp_hotfixes() {
-    local root=${LIBERALIS_HOTFIX_ROOT:-/var/lib/liberalis} d name names=()
+    local root=${LIBERALIS_HOTFIX_ROOT:-/var/lib/liberalis}
+    local included=${LIBERALIS_INCLUDED_HOTFIXES:-/usr/lib/liberalis/included-hotfixes}
+    local d name names=() seen=" "
+    if [ -f "$included" ]; then
+        while IFS= read -r name || [ -n "$name" ]; do
+            name=$(printf '%s' "$name" | LC_ALL=C tr -cd "A-Za-z0-9._-")
+            [ -n "$name" ] || continue
+            case "$seen" in *" $name "*) continue ;; esac
+            names+=("$name"); seen="$seen$name "
+        done <"$included"
+    fi
     shopt -s nullglob
     for d in "$root"/hotfix-*/applied; do
         [ -f "$d" ] || continue
         name=$(LC_ALL=C tr -cd "A-Za-z0-9._-" <"$d" | head -c 80)
         [ -n "$name" ] || name=$(basename "$(dirname "$d")")
-        names+=("$name")
+        case "$seen" in *" $name "*) continue ;; esac
+        names+=("$name"); seen="$seen$name "
     done
     shopt -u nullglob
     if [ ${#names[@]} -eq 0 ]; then

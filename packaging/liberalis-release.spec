@@ -69,6 +69,7 @@ cp -a . %{buildroot}/
 %{_sysconfdir}/fastfetch/
 %{_datadir}/liberalis/os-release
 %{_datadir}/liberalis/system-release
+%{_prefix}/lib/liberalis/included-hotfixes
 %{_datadir}/liberalis/TRADEMARKS
 %{_libexecdir}/liberalis/
 %{_unitdir}/liberalis-*.service
