@@ -101,8 +101,8 @@ echo "== unit file and sleep hook"
 grep -qx 'ExecStart=/usr/libexec/liberalis/liberalis-dgpu-cutoff resume-settle' "$UNIT" \
   && grep -qx 'Type=oneshot' "$UNIT" && ! grep -q '^\[Install\]' "$UNIT" \
   && ok "settle unit: oneshot, resume-settle, not enabled at boot" || bad "unit basics"
-grep -qx 'After=asusd.service liberalis-dgpu-cutoff.service' "$UNIT" \
-  && ok "settle unit ordered like the retry unit (stopped before the cutoff ExecStop at shutdown)" || bad "unit ordering"
+grep -qx 'After=asusd.service liberalis-dgpu-cutoff.service liberalis-dgpu-pre-shutdown.service' "$UNIT" \
+  && ok "settle unit ordered after cutoff, asusd and pre-shutdown" || bad "unit ordering"
 grep -q 'TimeoutStopFailureMode=terminate' "$UNIT" && grep -q 'TimeoutStartSec=900' "$UNIT" \
   && ok "settle unit timeouts" || bad "unit timeouts"
 sh -n "$HOOK" && ok "sleep hook passes sh -n" || bad "hook syntax"

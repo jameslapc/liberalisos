@@ -11,7 +11,7 @@ Documentation=file:///usr/share/doc/liberalis-release/RELEASE-NOTES.md
 # off or shutdown. Not enabled at boot; it only runs when started.
 # Ordered like liberalis-dgpu-retry.service: at shutdown it is stopped
 # before liberalis-dgpu-cutoff.service runs its ExecStop.
-After=asusd.service liberalis-dgpu-cutoff.service
+After=asusd.service liberalis-dgpu-cutoff.service liberalis-dgpu-pre-shutdown.service
 Wants=asusd.service
 # Skip on a VM or any machine without the ASUS dGPU firmware switch.
 ConditionPathExists=/sys/class/firmware-attributes/asus-armoury/attributes/dgpu_disable
