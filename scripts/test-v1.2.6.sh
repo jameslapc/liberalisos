@@ -180,7 +180,7 @@ cmp -s "$B/usr/bin/liberalis-power-gui" "$ROOT/welcome/src/liberalis-power-gui" 
 grep -q 'REBOOT RECOMMENDED' "$B/usr/bin/liberalis-power" && grep -q 'dGPU power rail' "$B/usr/bin/liberalis-power" && ok "CLI rows" || bad "cli rows"
 grep -q 'BUILD_LABEL = "V1.2.6"' "$ROOT/welcome/src/catalog.py" && ok "Welcome BUILD_LABEL V1.2.6" || bad "catalog label"
 cmp -s "$ROOT/welcome/src/catalog.py" "$B/usr/share/liberalis-welcome/catalog.py" && ok "catalog.py synced to rootfs" || bad "catalog not synced"
-grep -q '^BUILD_ID="v1.2.6"$' "$B/usr/share/liberalis/os-release" && ok "os-release v1.2.6" || bad "os-release"
+grep -q '^BUILD_ID="v1.2.6.4"$' "$B/usr/share/liberalis/os-release" && ok "os-release v1.2.6.4" || bad "os-release"
 for d in CHANGELOG-V1.2.6.md TESTING-V1.2.6.md; do
     [ -f "$ROOT/$d" ] && cmp -s "$ROOT/$d" "$B/usr/share/doc/liberalis-release/$d" && ok "$d in tree and rootfs doc" || bad "$d"
 done
@@ -239,7 +239,7 @@ grep -q "Detected V1.2.5: skipping V1.2 through V1.2.5 (already applied). Applyi
 cmp -s "$LX/liberalis-dgpu-cutoff" "$UR/usr/libexec/liberalis/liberalis-dgpu-cutoff" \
   && cmp -s "$B/usr/bin/liberalis-power-gui" "$UR/usr/bin/liberalis-power-gui" \
   && ok "V1.2.6 cutoff and Power app installed" || bad "files not installed"
-grep -q '^BUILD_ID="v1.2.6"$' "$UR/etc/os-release" && grep -q '^IMAGE_VERSION="V1.2.6"$' "$UR/etc/os-release" && ok "os-release v1.2.6" || bad "os-release after upgrade"
+grep -q '^BUILD_ID="v1.2.6.4"$' "$UR/etc/os-release" && grep -q '^IMAGE_VERSION="V1.2.6"$' "$UR/etc/os-release" && ok "os-release v1.2.6.4" || bad "os-release after upgrade"
 [ "$(cat "$UR/etc/liberalis/dgpu-cutoff")" = on ] && grep -q '^CO_OFFSET=-10$' "$UR/etc/liberalis/undervolt.conf" \
   && ok "cutoff setting and undervolt kept" || bad "settings changed"
 UP >"$T/u2.txt" 2>&1 || bad "second run exit"
@@ -254,7 +254,7 @@ echo "== 9b. upgrade 1.2.6 straight from V1.1 (chains through 1.2.5)"
 mk_root "$UR" v1.1
 UP >"$T/c1.txt" 2>&1 || { bad "chained exit"; tail -20 "$T/c1.txt"; }
 grep -q 'Detected V1.1: applying earlier upgrades through V1.2.5 first, then V1.2.6.' "$T/c1.txt" \
-  && grep -q '^BUILD_ID="v1.2.6"$' "$UR/etc/os-release" && [ -x "$UR/usr/libexec/liberalis/liberalis-dgpu-cutoff" ] \
+  && grep -q '^BUILD_ID="v1.2.6.4"$' "$UR/etc/os-release" && [ -x "$UR/usr/libexec/liberalis/liberalis-dgpu-cutoff" ] \
   && ok "V1.1 -> V1.2.6 in one run" || bad "chain: $(grep -E 'Detected|BUILD' "$T/c1.txt" "$UR/etc/os-release")"
 UP >"$T/c2.txt" 2>&1
 grep -q "Summary: 0 new, 0 updated" "$T/c2.txt" && ok "chained second run: nothing to do" || bad "chained second run: $(grep -E 'new     |update  |Summary' "$T/c2.txt")"

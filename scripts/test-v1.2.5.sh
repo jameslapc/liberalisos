@@ -282,7 +282,7 @@ grep -qE '^TimeoutStopSec=(20|45)$' "$B/usr/lib/systemd/system/liberalis-power-s
   && ok "liberalis-power-source.service TimeoutStopSec bounded (V1.2.6: 45)" || bad "TimeoutStopSec"
 grep -q 'local want="" i=0' "$LX/liberalis-dgpu-cutoff" && ok "cardwire_back initialises want" || bad "want init"
 grep -qE 'BUILD_LABEL = "V1\.2\.[56]"' "$ROOT/welcome/src/catalog.py" && ok "Welcome BUILD_LABEL V1.2.5+" || bad "catalog"
-grep -qE '^BUILD_ID="v1\.2\.[56]"$' "$B/usr/share/liberalis/os-release" && ok "os-release v1.2.5+" || bad "os-release"
+grep -qE '^BUILD_ID="v1\.2\.(5|6|6\.4)"$' "$B/usr/share/liberalis/os-release" && ok "os-release v1.2.5+" || bad "os-release"
 for d in CHANGELOG-V1.2.5.md TESTING-V1.2.5.md; do
     [ -f "$ROOT/$d" ] && cmp -s "$ROOT/$d" "$B/usr/share/doc/liberalis-release/$d" && ok "$d in tree and rootfs doc" || bad "$d"
 done

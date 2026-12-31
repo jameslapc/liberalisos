@@ -25,7 +25,7 @@
 #     Power shows "Reboot recommended" and nothing more is tried.
 #   - Leftover debug output to /tmp/holders.debug removed.
 #   - Docs and Welcome no longer send you to Fedora or Red Hat for help.
-#   - BUILD_ID="v1.2.6" / IMAGE_VERSION="V1.2.6" in os-release.
+#   - BUILD_ID="v1.2.6.4" / IMAGE_VERSION="V1.2.6" in os-release.
 # Settings stay as they are (cutoff on/off, undervolt, asusd, Cardwire).
 #
 # Replaced files are copied to /var/backups/liberalis-upgrade-1.2.6/<timestamp>/
@@ -85,7 +85,7 @@ if ver_lt "${build_id:-v0}" v1.2.5; then
     "$HERE/scripts/liberalis-upgrade-1.2.5.sh" "${pass[@]+"${pass[@]}"}"
     echo ""
     echo "== Now V1.2.6"
-elif [ "$build_id" = v1.2.6 ]; then
+elif [ "$build_id" = v1.2.6.4 ]; then
     echo "Detected $DETECTED: skipping V1.2 through V1.2.5 (already applied). Safe to rerun."
 else
     echo "Detected $DETECTED: skipping V1.2 through V1.2.5 (already applied). Applying V1.2.6."
@@ -189,14 +189,14 @@ say "== Build marker (os-release)"
 for rel in /usr/share/liberalis/os-release /etc/os-release; do
     f="$ROOT$rel"
     if [ ! -f "$f" ] || [ -L "$f" ]; then continue; fi
-    if grep -q '^BUILD_ID="v1.2.6"$' "$f" && grep -q '^IMAGE_VERSION="V1.2.6"$' "$f"; then
+    if grep -q '^BUILD_ID="v1.2.6.4"$' "$f" && grep -q '^IMAGE_VERSION="V1.2.6"$' "$f"; then
         SAME=$((SAME + 1)); continue
     fi
-    say "  update  $rel (BUILD_ID=\"v1.2.6\", IMAGE_VERSION=\"V1.2.6\")"
+    say "  update  $rel (BUILD_ID=\"v1.2.6.4\", IMAGE_VERSION=\"V1.2.6\")"
     CHANGED=$((CHANGED + 1))
     [ "$DRY" -eq 1 ] && continue
     sed -i '/^BUILD_ID=/d; /^IMAGE_VERSION=/d' "$f"
-    printf 'BUILD_ID="v1.2.6"\nIMAGE_VERSION="V1.2.6"\n' >>"$f"
+    printf 'BUILD_ID="v1.2.6.4"\nIMAGE_VERSION="V1.2.6"\n' >>"$f"
 done
 
 # ---- 5. housekeeping -------------------------------------------------------------------

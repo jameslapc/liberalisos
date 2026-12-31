@@ -349,7 +349,7 @@ grep -q 'session-up' "$B/usr/lib/systemd/system/liberalis-dgpu-session-reached.s
 # Header versions
 # V1.2.5: the tree now carries the V1.2.5 labels (the 1.2.4 upgrade still writes v1.2.4 below).
 grep -qE 'BUILD_LABEL = "V1\.2\.[56]"' "$ROOT/welcome/src/catalog.py" && ok "Welcome BUILD_LABEL V1.2.5+" || bad "catalog"
-grep -qE 'BUILD_ID="v1\.2\.[56]"' "$B/usr/share/liberalis/os-release" && ok "os-release v1.2.5+" || bad "os-release"
+grep -qE 'BUILD_ID="v1\.2\.(5|6|6\.4)"' "$B/usr/share/liberalis/os-release" && ok "os-release v1.2.5+" || bad "os-release"
 
 # ---------------------------------------------------------------------------
 mk_root() {

@@ -18,5 +18,5 @@ VARIANT="KDE Plasma"
 VARIANT_ID=kde
 LIBERALIS_FEDORA_VERSION_ID=45
 # Project milestone of this image (the OS version stays 45 "Zephyr").
-BUILD_ID="v1.2.6"
+BUILD_ID="v1.2.6.4"
 IMAGE_VERSION="V1.2.6"

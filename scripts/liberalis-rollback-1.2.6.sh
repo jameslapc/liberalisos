@@ -109,7 +109,7 @@ fi
 say ""
 say "$N step(s) $([ "$DRY" -eq 1 ] && echo 'would be done (dry run: nothing changed)' || echo 'done')."
 case "$from" in
-    v1.2.5|v1.2.6) ;;
+    v1.2.5|v1.2.6|v1.2.6.4) ;;
     *) say "This system was ${from} before; the same run also did the earlier upgrades. To go further back run: sudo ./scripts/liberalis-rollback-1.2.5.sh (then -1.2.4.sh, -1.2.3.sh, ...)" ;;
 esac
 [ "$DRY" -eq 1 ] || say "Reopen Liberalis Power. A reboot is not required."
