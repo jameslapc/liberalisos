@@ -1038,7 +1038,7 @@ rm -f "$WORK/bin/gdbus"
 set +e
 timeout 3 env \
     MOCK_STATE="$WORK/run" \
-    PATH="$WORK/bin:/usr/bin:/bin" \
+    PATH="$WORK/bin:$WORK/coreutils" \
     LIBERALIS_POWER_LIB="$LIB" \
     LIBERALIS_POWER_SYSFS="$WORK/sys" \
     LIBERALIS_BACKLIGHT_SYSFS="$WORK/sys" \
