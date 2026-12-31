@@ -56,7 +56,7 @@ Fedora major or installer-level changes.
 ## 2. VM: ISO install
 
 ISO built on the box 15 Nov 2026, 4:13 AM CST:
-`/workspace/f45-buildroot/var/tmp/liberalis-iso/LiberalisOS-45-KDE-V1.1-x86_64.iso`
+`/var/tmp/liberalis-iso/LiberalisOS-45-KDE-V1.1-x86_64.iso`
 (2,794,078,208 bytes = 2.6 GiB; sha256
 `6d0e57f93eb546a8f7d409c6282fee09cd5b7722655ff842439ae7b4be0063b3`;
 2024 packages; kernel 7.3.3-300.fc45, the newest in Fedora updates at build
