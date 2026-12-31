@@ -68,6 +68,10 @@ GPU back within a few seconds.
 - On AC: suspend, resume, check `nvidia-smi -L`.
 - Suspend on battery, plug in while asleep, then resume: the GPU should be
   back within about 30 s.
+- 1.2.6.4 unplug-while-asleep, then a second sleep: battery, cutoff enabled,
+  GPU on. Sleep and wake. Within about 15 s close the lid again. Leave it
+  asleep for at least 5 minutes. Wake. Expect no `marker is still there`
+  warning, a fresh ~20 s wait, then a normal cut.
 
 ## 6. If Liberalis Power says "Reboot recommended"
 
