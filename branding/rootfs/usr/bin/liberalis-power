@@ -58,13 +58,14 @@ row() { printf '  %-28s %s\n' "$1" "$2"; }
 lp_hotfixes() {
     local root=${LIBERALIS_HOTFIX_ROOT:-/var/lib/liberalis}
     local included=${LIBERALIS_INCLUDED_HOTFIXES:-/usr/lib/liberalis/included-hotfixes}
-    local d name names=() seen=" "
+    local d name prefix names=() seen=" "
     if [ -f "$included" ]; then
         while IFS= read -r name || [ -n "$name" ]; do
             name=$(printf '%s' "$name" | LC_ALL=C tr -cd "A-Za-z0-9._-")
             [ -n "$name" ] || continue
-            case "$seen" in *" $name "*) continue ;; esac
-            names+=("$name"); seen="$seen$name "
+            prefix=${name%%-*}
+            case "$seen" in *" $prefix "*) continue ;; esac
+            names+=("$name"); seen="$seen$prefix "
         done <"$included"
     fi
     shopt -s nullglob
@@ -72,8 +73,9 @@ lp_hotfixes() {
         [ -f "$d" ] || continue
         name=$(LC_ALL=C tr -cd "A-Za-z0-9._-" <"$d" | head -c 80)
         [ -n "$name" ] || name=$(basename "$(dirname "$d")")
-        case "$seen" in *" $name "*) continue ;; esac
-        names+=("$name"); seen="$seen$name "
+        prefix=${name%%-*}
+        case "$seen" in *" $prefix "*) continue ;; esac
+        names+=("$name"); seen="$seen$prefix "
     done
     shopt -u nullglob
     if [ ${#names[@]} -eq 0 ]; then

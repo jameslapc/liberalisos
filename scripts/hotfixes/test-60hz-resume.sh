@@ -515,6 +515,21 @@ if [ -f "$POWER" ]; then
     echo "$hf_inc" | grep -q '1.2.6.1' && echo "$hf_inc" | grep -q '1.2.6.4' \
         && ok "liberalis-power status lists image included-hotfixes" \
         || bad "status included-hotfixes missing: $hf_inc"
+    mkdir -p "$WORK/hotfix/hotfix-1.2.6.3"
+    printf '1.2.6.3-shutdown-persist\n' >"$WORK/hotfix/hotfix-1.2.6.3/applied"
+    hf_dup=$(
+        LIBERALIS_POWER_LIB="$LIB" \
+        LIBERALIS_POWER_SYSFS="$WORK/sys" \
+        LIBERALIS_HOTFIX_ROOT="$WORK/hotfix" \
+        LIBERALIS_INCLUDED_HOTFIXES="$HERE/branding/rootfs/usr/lib/liberalis/included-hotfixes" \
+        XDG_CONFIG_HOME="$WORK/config" \
+        "$POWER" status 2>/dev/null
+    )
+    echo "$hf_dup" | grep -q '1.2.6.3-shutdown-persist' \
+        && bad "status duplicated 1.2.6.3 stamp beside image entry: $hf_dup" \
+        || { echo "$hf_dup" | grep -q '1.2.6.3' \
+            && ok "liberalis-power status dedupes hotfix stamps by version prefix" \
+            || bad "status missing 1.2.6.3 after dedupe: $hf_dup"; }
 else
     ok "liberalis-power not in this packet (unchanged from 1.2.6.1; status checks skipped)"
 fi
