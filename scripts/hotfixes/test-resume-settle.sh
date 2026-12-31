@@ -248,6 +248,34 @@ echo disabled >"$F/sys/class/drm/card1-eDP-1/enabled"
 out=$(LIBERALIS_DGPU_SETTLE_SOFT_MAX=2 settle)
 [ "$(ATTR)" = 1 ] && echo "$out" | grep -q 'internal panel not on yet after 2s; cutting anyway' && ok "settle: dark panel waived after SOFT_MAX" || bad "panel waive: $out"
 
+echo "== resume-settle: 8h suspend must not age the marker (CLOCK_MONOTONIC stops; wall clock jumps)"
+gpu_on_battery
+resumed $(( $(now) - 68400 )); mark_sleep $(( $(now) - 68400 )) 888
+CLOCKF="$T/mono-clock"
+echo 1000 >"$CLOCKF"
+DATEBIN="$T/datebin"
+mkdir -p "$DATEBIN"
+REAL_DATE=$(command -v date)
+cat >"$DATEBIN/date" <<EOF
+#!/bin/bash
+# Wall-clock shim: after the jump file exists, date +%s is 8h ahead.
+if [ -e "$T/wall-jumped" ] && [ "\${1:-}" = "+%s" ]; then
+  echo \$(( \$($REAL_DATE +%s) + 28800 ))
+else
+  exec $REAL_DATE "\$@"
+fi
+EOF
+chmod +x "$DATEBIN/date"
+# Monotonic clock advances one second per poll; the wall clock jumps 8h.
+step 'echo $((1000 + $1)) >"'"$CLOCKF"'"; if [ "$1" = 1 ]; then touch "'"$T"'/wall-jumped"; fi'
+out=$(PATH="$DATEBIN:$PATH" LIBERALIS_DGPU_TEST_CLOCK="$CLOCKF" LIBERALIS_DGPU_SETTLE_MAX=5 settle)
+[ "$(ATTR)" = 0 ] && [ -e "$F/run/sleeping" ] \
+  && ! echo "$out" | grep -q 'marker is still there' \
+  && ! echo "$out" | grep -q 'cutting now' \
+  && ok "settle: 8h wall-clock jump does not stale the marker or cut" || bad "suspend clock: marker=$( [ -e "$F/run/sleeping" ] && echo present || echo gone ) $out"
+rm -f "$T/wall-jumped"
+unset LIBERALIS_DGPU_TEST_CLOCK
+
 echo "== resume-settle: leftover marker (post hook never ran) is ignored after SLEEP_MARK_STALE"
 gpu_on_battery; resumed $(( $(now) - 100 )); mark_sleep $(( $(now) - 100 )) 555
 out=$(LIBERALIS_DGPU_SLEEP_MARK_STALE=3 settle)

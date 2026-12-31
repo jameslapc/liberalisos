@@ -464,14 +464,23 @@ defer_cut_after_resume() {
     fi
 }
 
-settle_uptime() {  # integer seconds from /proc/uptime (monotonic; excludes suspend)
+settle_clock() {  # integer CLOCK_MONOTONIC seconds; this clock stops during suspend. /proc/uptime is CLOCK_BOOTTIME and does not.
     local u
-    u=$(awk '{printf "%d", $1}' /proc/uptime 2>/dev/null || true)
+    # Test-only override, honoured only when $TESTING is set.
+    if [ -n "$TESTING" ] && [ -n "${LIBERALIS_DGPU_TEST_CLOCK:-}" ]; then
+        if [ -f "$LIBERALIS_DGPU_TEST_CLOCK" ]; then
+            u=$(head -n 1 "$LIBERALIS_DGPU_TEST_CLOCK" 2>/dev/null | tr -cd '0-9')
+        else
+            u=$LIBERALIS_DGPU_TEST_CLOCK
+        fi
+    else
+        u=$(python3 -I -S -c 'import time; print(int(time.clock_gettime(time.CLOCK_MONOTONIC)))' 2>/dev/null || true)
+    fi
     case "$u" in ''|*[!0-9]*) printf '0' ;; *) printf '%s' "$u" ;; esac
 }
-settle_elapsed() {  # <start uptime seconds>
+settle_elapsed() {  # <start CLOCK_MONOTONIC seconds>
     local now e
-    now=$(settle_uptime)
+    now=$(settle_clock)
     e=$((now - $1))
     [ "$e" -ge 0 ] 2>/dev/null || e=0
     printf '%s' "$e"
@@ -522,9 +531,9 @@ settle_cancel() {  # 0 (and logged) = stop waiting: AC back, cutoff off, or shut
     return 1
 }
 # V1.2.6.4: liberalis-dgpu-resume-settle.service. Waits WITHOUT the lock,
-# bounding the wait by elapsed /proc/uptime seconds (monotonic; a suspend
-# does not advance that clock), then takes the lock, re-checks everything
-# and cuts like apply.
+# bounding the wait by elapsed CLOCK_MONOTONIC seconds (that clock stops
+# during suspend; /proc/uptime is CLOCK_BOOTTIME and does not), then takes
+# the lock, re-checks everything and cuts like apply.
 resume_settle() {
     local i=0 max soft stale min poll start start_tok tok last_ra ra now age hard soft_why busy
     local hard_ok_at="" marker_start="" marker_age=0 marker_seen=0 prev_marker=0 last_msg="" msg="" rc=0 elapsed=0
@@ -535,7 +544,7 @@ resume_settle() {
     # Production polls at least once a second; tests may set 0.
     if [ -z "$TESTING" ] && [ "$poll" -lt 1 ] 2>/dev/null; then poll=1; fi
     min=$(settle_min)
-    start=$(settle_uptime)
+    start=$(settle_clock)
     # A marker already present now belongs to the resume whose post hook has
     # not run yet (udev beat it). A marker with any other token is a new suspend.
     start_tok=$(sleep_token)
@@ -558,10 +567,10 @@ resume_settle() {
                 log "resume-settle: cancelled (suspending); waiting again after the next resume"
                 remember "resume-settle cancelled: suspending (waits again after resume)"
                 start_tok=$tok; prev_marker=1; marker_seen=1; marker_age=0; marker_start=""; hard_ok_at=""; i=0; last_msg=""
-                start=$(settle_uptime); elapsed=0
+                start=$(settle_clock); elapsed=0
             fi
             marker_seen=1
-            [ -n "$marker_start" ] || marker_start=$(settle_uptime)
+            [ -n "$marker_start" ] || marker_start=$(settle_clock)
             marker_age=$(settle_elapsed "$marker_start")
             if [ "$marker_age" -gt "$stale" ]; then
                 log "WARNING resume-settle: the sleep marker is still there after ${stale}s awake (did the post-resume hook run?); ignoring it"
@@ -592,7 +601,7 @@ resume_settle() {
             hard="${elapsed}s awake (need ${min}s)"
         fi
         if [ -z "$hard" ]; then
-            [ -n "$hard_ok_at" ] || hard_ok_at=$(settle_uptime)
+            [ -n "$hard_ok_at" ] || hard_ok_at=$(settle_clock)
             busy=$(settle_units_busy)
             soft_why=$busy
             panel_lit || soft_why="${soft_why:+$soft_why, }internal panel not on yet"
