@@ -32,29 +32,32 @@ if command -v shellcheck >/dev/null 2>&1; then
   echo "== shellcheck (V1.2 - V1.2.6 power scripts)"
   # Temporary: only shellcheck errors fail validation; warnings and notes are ignored.
   echo "   temporary: failing only on shellcheck errors (--severity=error)"
-  if shellcheck --severity=error -x \
-      branding/rootfs/usr/bin/liberalis-power \
-      branding/rootfs/usr/libexec/liberalis/liberalis-power-lib.sh \
-      branding/rootfs/usr/libexec/liberalis/liberalis-power-source \
-      branding/rootfs/usr/libexec/liberalis/liberalis-power-session \
-      branding/rootfs/usr/libexec/liberalis/liberalis-tuned-devices \
-      branding/rootfs/usr/libexec/liberalis/liberalis-bluetooth-boot \
-      branding/rootfs/usr/lib/systemd/system-sleep/liberalis-power-source \
-      branding/rootfs/usr/lib/tuned/profiles/liberalis-*/script.sh \
-      welcome/src/liberalis-welcome-helper \
-      branding/rootfs/usr/libexec/liberalis/liberalis-dgpu-cutoff \
-      branding/rootfs/usr/libexec/liberalis/liberalis-desktop-gpu \
-      branding/rootfs/usr/libexec/liberalis/liberalis-power-helper \
-      branding/rootfs/usr/libexec/liberalis/liberalis-session-up \
-      branding/rootfs/usr/bin/liberalis-power \
-      branding/rootfs/etc/xdg/plasma-workspace/env/liberalis-desktop-radeon.sh \
-      scripts/liberalis-upgrade-1.2.5.sh scripts/liberalis-rollback-1.2.5.sh \
-      scripts/liberalis-upgrade-1.2.3.sh scripts/liberalis-rollback-1.2.3.sh \
-      scripts/liberalis-upgrade-1.2.2.sh scripts/liberalis-rollback-1.2.2.sh \
-      scripts/liberalis-upgrade-1.2.sh scripts/liberalis-rollback-1.2.sh \
-      scripts/liberalis-upgrade-1.2.1.sh scripts/liberalis-rollback-1.2.1.sh \
-      scripts/test-v1.2.sh scripts/test-v1.2.1.sh scripts/test-v1.2.2.sh scripts/test-v1.2.3.sh scripts/test-v1.2.4.sh scripts/test-v1.2.5.sh scripts/test-v1.2.6.sh scripts/fake-g14.sh; then
-    echo "   OK"
+  sc_files=(
+      branding/rootfs/usr/bin/liberalis-power
+      branding/rootfs/usr/libexec/liberalis/liberalis-power-lib.sh
+      branding/rootfs/usr/libexec/liberalis/liberalis-power-source
+      branding/rootfs/usr/libexec/liberalis/liberalis-power-session
+      branding/rootfs/usr/libexec/liberalis/liberalis-tuned-devices
+      branding/rootfs/usr/libexec/liberalis/liberalis-bluetooth-boot
+      branding/rootfs/usr/lib/systemd/system-sleep/liberalis-power-source
+      branding/rootfs/usr/lib/tuned/profiles/liberalis-*/script.sh
+      welcome/src/liberalis-welcome-helper
+      branding/rootfs/usr/libexec/liberalis/liberalis-dgpu-cutoff
+      branding/rootfs/usr/libexec/liberalis/liberalis-desktop-gpu
+      branding/rootfs/usr/libexec/liberalis/liberalis-power-helper
+      branding/rootfs/usr/libexec/liberalis/liberalis-session-up
+      branding/rootfs/usr/bin/liberalis-power
+      branding/rootfs/etc/xdg/plasma-workspace/env/liberalis-desktop-radeon.sh
+      scripts/liberalis-upgrade-1.2.5.sh scripts/liberalis-rollback-1.2.5.sh
+      scripts/liberalis-upgrade-1.2.3.sh scripts/liberalis-rollback-1.2.3.sh
+      scripts/liberalis-upgrade-1.2.2.sh scripts/liberalis-rollback-1.2.2.sh
+      scripts/liberalis-upgrade-1.2.sh scripts/liberalis-rollback-1.2.sh
+      scripts/liberalis-upgrade-1.2.1.sh scripts/liberalis-rollback-1.2.1.sh
+      scripts/test-v1.2.sh scripts/test-v1.2.1.sh scripts/test-v1.2.2.sh scripts/test-v1.2.3.sh scripts/test-v1.2.4.sh scripts/test-v1.2.5.sh scripts/test-v1.2.6.sh scripts/fake-g14.sh
+  )
+  if shellcheck --severity=error -x "${sc_files[@]}"; then
+    sc_notes=$(shellcheck -f gcc -x "${sc_files[@]}" 2>/dev/null | grep -c . || true)
+    echo "   ${sc_notes} warnings/notes, not failing"
   else
     rc=1
   fi

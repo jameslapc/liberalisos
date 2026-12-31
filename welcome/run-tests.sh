@@ -54,7 +54,12 @@ SC=$(command -v shellcheck || echo /tmp/venv/bin/shellcheck)
 if [ -x "$SC" ]; then
   # Temporary: only shellcheck errors fail validation; warnings and notes are ignored.
   echo "   temporary: failing only on shellcheck errors (--severity=error)"
-  "$SC" --severity=error -x "$SRC/src/liberalis-welcome-helper" "$SRC/src/liberalis-undervolt" "$SRC/src/liberalis-kernel" "$SRC/data/liberalis-undervolt.sleep" || rc=1
+  if "$SC" --severity=error -x "$SRC/src/liberalis-welcome-helper" "$SRC/src/liberalis-undervolt" "$SRC/src/liberalis-kernel" "$SRC/data/liberalis-undervolt.sleep"; then
+    sc_notes=$("$SC" -f gcc -x "$SRC/src/liberalis-welcome-helper" "$SRC/src/liberalis-undervolt" "$SRC/src/liberalis-kernel" "$SRC/data/liberalis-undervolt.sleep" 2>/dev/null | grep -c . || true)
+    echo "   ${sc_notes} warnings/notes, not failing"
+  else
+    rc=1
+  fi
 else
   echo "shellcheck not available; skipped"
 fi
