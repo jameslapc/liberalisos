@@ -250,6 +250,38 @@ RB >"$T/r1.txt" 2>&1 || { bad "rollback exit"; tail -20 "$T/r1.txt"; }
 grep -q '^BUILD_ID="v1.2.5"$' "$UR/etc/os-release" && grep -q 'v1.2.5-stand-in' "$UR/usr/libexec/liberalis/liberalis-dgpu-cutoff" \
   && [ ! -f "$UR/usr/share/doc/liberalis-release/CHANGELOG-V1.2.6.md" ] \
   && ok "rollback: back to V1.2.5 files, new docs removed" || bad "rollback: $(grep BUILD_ID "$UR/etc/os-release") $(cat "$T/r1.txt")"
+echo "== 9a. upgrade from v1.2.6 installs hotfix files and enables pre-shutdown"
+mk_root "$UR" v1.2.6
+mkdir -p "$T/dgpu/sys/class/firmware-attributes/asus-armoury/attributes/dgpu_disable"
+echo 0 >"$T/dgpu/sys/class/firmware-attributes/asus-armoury/attributes/dgpu_disable/current_value"
+UP126() { env LIBERALIS_UPGRADE_PKGS="tuned iw psmisc" LIBERALIS_POWER_SYSFS="$T/dgpu/sys" LIBERALIS_UPGRADE_ROOT="$UR" "$ROOT/scripts/liberalis-upgrade-1.2.6.sh" "$@"; }
+RB126() { env LIBERALIS_UPGRADE_ROOT="$UR" LIBERALIS_POWER_SYSFS="$T/dgpu/sys" "$ROOT/scripts/liberalis-rollback-1.2.6.sh" "$@"; }
+UP126 >"$T/h1.txt" 2>&1 || { bad "v1.2.6 upgrade exit"; tail -20 "$T/h1.txt"; }
+missing=""
+for f in \
+    usr/lib/systemd/system/liberalis-dgpu-pre-shutdown.service \
+    usr/lib/systemd/system/liberalis-dgpu-resume-settle.service \
+    usr/libexec/liberalis/liberalis-power-session \
+    usr/lib/systemd/user/liberalis-power-session.service \
+    usr/lib/liberalis/included-hotfixes \
+    usr/lib/systemd/system-preset/80-liberalis.preset \
+    usr/lib/systemd/user-preset/80-liberalis.preset \
+    usr/lib/systemd/system-sleep/liberalis-power-source \
+    usr/libexec/liberalis/liberalis-dgpu-cutoff \
+    usr/bin/liberalis-power
+do
+    [ -e "$UR/$f" ] || missing="$missing $f"
+done
+[ -z "$missing" ] && ok "v1.2.6 upgrade installed every 1.2.6.1-1.2.6.4 file" || bad "missing after upgrade:$missing"
+grep -q 'systemctl enable --now liberalis-dgpu-pre-shutdown.service' "$T/h1.txt" \
+  && ok "v1.2.6 upgrade attempts enable --now of pre-shutdown" || bad "enable not attempted: $(cat "$T/h1.txt")"
+RB126 >"$T/h2.txt" 2>&1 || { bad "v1.2.6 rollback exit"; tail -20 "$T/h2.txt"; }
+dis_l=$(grep -n 'disable --now liberalis-dgpu-pre-shutdown.service' "$T/h2.txt" | head -n1 | cut -d: -f1)
+rm_l=$(grep -n 'remove  /usr/lib/systemd/system/liberalis-dgpu-pre-shutdown.service' "$T/h2.txt" | head -n1 | cut -d: -f1)
+[ -n "$dis_l" ] && [ -n "$rm_l" ] && [ "$dis_l" -lt "$rm_l" ] \
+  && [ ! -e "$UR/usr/lib/systemd/system/liberalis-dgpu-pre-shutdown.service" ] \
+  && ok "rollback disables pre-shutdown before removing the unit" || bad "rollback order dis=$dis_l rm=$rm_l: $(cat "$T/h2.txt")"
+
 echo "== 9b. upgrade 1.2.6 straight from V1.1 (chains through 1.2.5)"
 mk_root "$UR" v1.1
 UP >"$T/c1.txt" 2>&1 || { bad "chained exit"; tail -20 "$T/c1.txt"; }

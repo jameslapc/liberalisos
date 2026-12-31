@@ -68,7 +68,14 @@ elif [ -x "$DG" ] && [ -e "$ROOT/var/lib/liberalis/cardwire-mode.prev" ]; then
 fi
 # Desktop on Radeon only and the cutoff setting are kept (both exist in V1.2.5).
 
-# ---- 2. restore replaced files (oldest backup = the pre-V1.2.6 copy) -----------------
+# ---- 2. disable the pre-shutdown unit before its file is removed -------------------
+say "== Pre-shutdown unit"
+say "  systemctl disable --now liberalis-dgpu-pre-shutdown.service"; N=$((N + 1))
+if live; then
+    systemctl disable --now liberalis-dgpu-pre-shutdown.service >/dev/null 2>&1 || true
+fi
+
+# ---- 3. restore replaced files (oldest backup = the pre-V1.2.6 copy) -----------------
 say "== Restore replaced files"
 declare -A SEEN=()
 shopt -s nullglob
@@ -84,7 +91,7 @@ for dir in "$ROOT"/var/backups/liberalis-upgrade-1.2.6/*/; do
     done < <(find "$dir" -type f -print0 | sort -z)
 done
 
-# ---- 3. delete files V1.2.6 created ---------------------------------------------------
+# ---- 4. delete files V1.2.6 created ---------------------------------------------------
 say "== Remove files added by V1.2.6"
 if [ -f "$STATE_DIR/new-files.txt" ]; then
     while IFS= read -r rel; do
@@ -96,7 +103,7 @@ if [ -f "$STATE_DIR/new-files.txt" ]; then
     done <"$STATE_DIR/new-files.txt"
 fi
 
-# ---- 4. housekeeping -------------------------------------------------------------------
+# ---- 5. housekeeping -------------------------------------------------------------------
 if live; then
     systemctl daemon-reload || true
     command -v restorecon >/dev/null 2>&1 && restorecon -R /etc/os-release /usr/bin /usr/libexec/liberalis /usr/lib/systemd /usr/share/applications /etc/xdg 2>/dev/null || true

@@ -150,6 +150,13 @@ FILES=(
     usr/lib/systemd/system/liberalis-dgpu-resume.timer
     usr/lib/systemd/system/liberalis-dgpu-retry.service
     usr/lib/systemd/system/liberalis-dgpu-after-graphical.service
+    usr/lib/systemd/system/liberalis-dgpu-pre-shutdown.service
+    usr/lib/systemd/system/liberalis-dgpu-resume-settle.service
+    usr/libexec/liberalis/liberalis-power-session
+    usr/lib/systemd/user/liberalis-power-session.service
+    usr/lib/liberalis/included-hotfixes
+    usr/lib/systemd/system-preset/80-liberalis.preset
+    usr/lib/systemd/user-preset/80-liberalis.preset
     usr/lib/tmpfiles.d/liberalis-power.conf
     usr/share/liberalis/power.conf
     usr/bin/liberalis-power
@@ -166,6 +173,7 @@ done
 
 # ---- 3. services -------------------------------------------------------------------
 say "== Services"
+say "  systemctl daemon-reload"
 if live; then
     systemctl daemon-reload || true
     # Create the empty session flag now (an existing flag is left as it is).
@@ -176,6 +184,11 @@ if has_dgpu; then
     # its shutdown step mid-session). The new cutoff is used from the next
     # plug/unplug or 3-minute retry on.
     say "  note    the new dGPU cutoff is used from the next unplug/plug (no restart needed)."
+    # --now: ExecStop of the pre-shutdown unit only runs if the unit is active.
+    say "  systemctl enable --now liberalis-dgpu-pre-shutdown.service"
+    if live; then
+        systemctl enable --now liberalis-dgpu-pre-shutdown.service >/dev/null 2>&1 || true
+    fi
     if live && systemctl is-failed -q liberalis-dgpu-cutoff.service 2>/dev/null; then
         systemctl reset-failed liberalis-dgpu-cutoff.service 2>/dev/null || true
         systemctl start liberalis-dgpu-cutoff.service >/dev/null 2>&1 || true
