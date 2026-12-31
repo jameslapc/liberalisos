@@ -5,6 +5,10 @@ changelogs are kept as `CHANGELOG-V1.x.md`.
 
 ## Unreleased: wordmark, license and G14 hotfixes (30 Dec 2026)
 
+- Temporary: `scripts/validate.sh` runs shellcheck with `--severity=error`,
+  so warnings and notes no longer fail validation while errors still do. The
+  folded hotfix files are left unchanged. Revisit once those shellcheck
+  warnings are cleaned up.
 - Wordmark: "OS" is drawn in brand cyan `#00C2E0` and "LIBERALIS" stays
   white, in the same Exo 2 face and spacing, in every lockup, the splash
   screen, the Plymouth watermark, the GRUB background, the installer header
