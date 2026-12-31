@@ -53,7 +53,9 @@ changelogs are kept as `CHANGELOG-V1.x.md`.
     Install and test status unknown: awaiting hardware test.
     The settle wait is bounded by elapsed `/proc/uptime` seconds (min 15 s,
     soft 60 s, max 180 s, stale marker 60 s), and the unit
-    `TimeoutStartSec` is 15 min as a last-resort backstop.
+    `TimeoutStartSec` is 15 min as a last-resort backstop. If the machine
+    resumes again while the settle unit is waiting for the cutoff lock, the
+    cut is handed to the 3-minute retry instead of proceeding.
   - The offline hotfix tests are in `scripts/hotfixes/`, pointed at the
     repository layout. Checks that only tested the laptop install and
     rollback scripts were dropped, because those scripts are not part of

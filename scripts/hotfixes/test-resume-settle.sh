@@ -254,6 +254,27 @@ out=$(LIBERALIS_DGPU_SLEEP_MARK_STALE=3 settle)
 [ "$(ATTR)" = 1 ] && echo "$out" | grep -q 'WARNING resume-settle: the sleep marker is still there after 3s awake' \
   && [ ! -e "$F/run/sleeping" ] && ok "settle: stale marker ignored with a WARNING, then cut" || bad "stale: $out"
 
+echo "== resume-settle: resumed again while waiting for the lock: retry, no silent exit"
+gpu_on_battery; resumed $(( $(now) - 100 ))
+# Hold the lock, then during the wait the marker comes and goes and resumed-at changes.
+( flock -n 9 || exit 1
+  sleep 0.4
+  printf '%s 444\n' "$(date +%s)" >"$F/run/sleeping"
+  sleep 0.2
+  echo "$(date +%s)" >"$F/run/resumed-at"
+  rm -f "$F/run/sleeping"
+  sleep 0.4
+) 9>"$F/run/dgpu-cutoff.lock" &
+sleep 0.2
+out=$(LIBERALIS_DGPU_LOCK_WAIT=5 settle)
+wait
+[ "$(ATTR)" = 0 ] && echo "$out" | grep -q 'resume-settle: resumed again while waiting for the lock; handing over to the 3-minute retry' \
+  && echo "$out" | grep -q 'resumed again during the settle lock wait' \
+  && echo "$out" | grep -q 'trying again in 3 minutes' \
+  && ! echo "$out" | grep -q 'cutting now' \
+  && ok "settle: re-resume during the lock wait hands over to the retry" || bad "lock re-resume: $out"
+rm -f "$F/run/sleeping"
+
 echo "== resume-settle: lock busy -> retry later (no cut, no hang)"
 gpu_on_battery; resumed $(( $(now) - 100 ))
 exec 8>"$F/run/dgpu-cutoff.lock"; flock -n 8

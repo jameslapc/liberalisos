@@ -631,6 +631,11 @@ resume_settle() {
         defer_cut_until_graphical
         return 0
     fi
+    if fresh_resume; then
+        log "resume-settle: resumed again while waiting for the lock; handing over to the 3-minute retry"
+        retry_later "resumed again during the settle lock wait"
+        return 0
+    fi
     log "resume-settle: cutting now"
     cut_off || rc=$?
     watch_cut_done
