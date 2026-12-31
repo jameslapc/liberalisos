@@ -28,12 +28,11 @@ changelogs are kept as `CHANGELOG-V1.x.md`.
     dies (user unit: `RestartSec=2`, start limit 10 in 120 s).
     `liberalis-power status` gains a `hotfixes` row. Installed on the G14;
     hardware test result not recorded: awaiting hardware test.
-  - **1.2.6.1 OLED backlight guard** (from the 1.2.6.1-60hz-backlight
-    bundle, backlight files only; that bundle's older session hook was not
-    used): a udev rule hides the phantom `nvidia_*` backlight and starts
-    `liberalis-backlight-guard.service`, which puts the AMD panel backlight
-    back if it dropped after the NVIDIA backlight appeared. Not found on the
-    G14 snapshot: awaiting hardware test.
+  - **1.2.6.1 OLED backlight guard**: removed from the image (30 Dec 2026).
+    The helper, its oneshot unit, the udev rule and its spec entry are gone
+    from what ships. The files and their offline test are parked in
+    `contrib/untested/oled-backlight-guard/`, which is not copied into the
+    image. Awaiting hardware test.
   - **1.2.6.2-brightness-resync**: after resume, unlock or startup, if the
     panel stays at about 30% of the brightness KDE shows (PowerDevil's
     idle-dim stuck), `plasma-powerdevil.service` is restarted once,
@@ -44,8 +43,9 @@ changelogs are kept as `CHANGELOG-V1.x.md`.
     `liberalis-dgpu-pre-shutdown.service`, enabled by default, writes
     `dgpu_disable=0` with the root-port wake at the start of shutdown, so a
     battery shutdown after a dGPU cut no longer stalls about 20 s. Installed
-    on the G14; the battery shutdown test was put off: awaiting hardware
-    test.
+    on the G14; the battery shutdown test was put off: awaiting battery
+    shutdown test (awaiting hardware test). Kept enabled by default in the
+    kickstart and the system preset.
   - **1.2.6.4-resume-settle**: the sleep hook marks a sleep in progress, and
     a battery dGPU cut that is due right after resume (for example after
     unplugging while asleep) is deferred to the new

@@ -3,7 +3,7 @@
 # No root, no laptop, no PCI.
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
-ROOT=$(cd "$HERE/../.." && pwd)/branding/rootfs
+ROOT="$HERE"
 GUARD="$ROOT/usr/libexec/liberalis/liberalis-backlight-guard"
 RULE="$ROOT/usr/lib/udev/rules.d/99-liberalis-nvidia-backlight.rules"
 UNIT="$ROOT/usr/lib/systemd/system/liberalis-backlight-guard.service"
