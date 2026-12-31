@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=CPU Undervolt (Liberalis)
+GenericName=CPU undervolt
+Comment=Opt-in AMD Curve Optimizer undervolt for Ryzen AI 300 (Strix Point), with Reset to stock
+Exec=liberalis-welcome --undervolt
+Icon=liberalis-logo
+Terminal=false
+Categories=System;Settings;
+Keywords=undervolt;curve optimizer;ryzenadj;power;

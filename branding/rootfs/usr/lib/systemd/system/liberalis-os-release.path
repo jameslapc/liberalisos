@@ -1,0 +1,10 @@
+[Unit]
+Description=Watch for fedora-release restoring /etc/os-release
+
+[Path]
+PathChanged=/etc/os-release
+PathChanged=/etc/system-release
+Unit=liberalis-os-release.service
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,174 @@
+#!/bin/bash
+# liberalis-kernel — small, safe kernel helpers for LiberalisOS (V1.1).
+#
+#   liberalis-kernel list                  installed kernels, default, running
+#   sudo liberalis-kernel boot-previous --once
+#                                          boot the previous kernel on the NEXT
+#                                          boot only (grub2-reboot); the default
+#                                          is unchanged, so the boot after that
+#                                          is normal again
+#   sudo liberalis-kernel boot-previous    make the previous kernel the default
+#                                          (grubby --set-default) until you run
+#   sudo liberalis-kernel restore-default  newest stock kernel becomes default
+#   sudo liberalis-kernel ogc-remove       remove the experimental OGC kernel
+#                                          (only its own EVRs), stock = default
+#   liberalis-kernel staggering-status     is staggered-kernel mode on? (V1.1:
+#                                          shipped off; docs/kernel-staggering.md)
+#
+# "Previous" = the newest installed kernel older than the one currently booted
+# (or older than the default, if the running kernel is already older).
+# Kernels whose release contains "ogc" are never picked as "previous" or as
+# the restored default.
+set -euo pipefail
+export LC_ALL=C
+
+BOOT=${LIBERALIS_KERNEL_BOOT:-/boot}
+
+die() { echo "liberalis-kernel: $*" >&2; exit 1; }
+need_root() { [ "$(id -u)" -eq 0 ] || die "run with sudo"; }
+
+stock_kernels() {
+    # Newest first. One "VERSION-RELEASE.ARCH" per line.
+    if [ -n "${LIBERALIS_KERNEL_LIST:-}" ]; then
+        tr ' ' '\n' <<<"$LIBERALIS_KERNEL_LIST" | grep -v '^$' | grep -v ogc | sort -rV
+        return
+    fi
+    rpm -q kernel-core --qf '%{VERSION}-%{RELEASE}.%{ARCH}\n' 2>/dev/null \
+        | grep -v 'not installed' | grep -v ogc | sort -rV
+}
+all_kernels() {
+    if [ -n "${LIBERALIS_KERNEL_LIST:-}" ]; then
+        tr ' ' '\n' <<<"$LIBERALIS_KERNEL_LIST" | grep -v '^$' | sort -rV
+        return
+    fi
+    rpm -q kernel-core --qf '%{VERSION}-%{RELEASE}.%{ARCH}\n' 2>/dev/null \
+        | grep -v 'not installed' | sort -rV
+}
+running() { printf '%s' "${LIBERALIS_KERNEL_RUNNING:-$(uname -r)}"; }
+default_kernel() {
+    if [ -n "${LIBERALIS_KERNEL_DEFAULT:-}" ]; then
+        printf '%s' "$LIBERALIS_KERNEL_DEFAULT"
+        return
+    fi
+    grubby --default-kernel 2>/dev/null | sed "s|^$BOOT/vmlinuz-||" || true
+}
+
+previous_kernel() {
+    local ref k
+    ref=$(running)
+    while IFS= read -r k; do
+        [ -n "$k" ] || continue
+        if [ "$k" != "$ref" ] && [ "$(printf '%s\n%s\n' "$k" "$ref" | sort -V | head -n 1)" = "$k" ]; then
+            printf '%s' "$k"
+            return 0
+        fi
+    done < <(stock_kernels)
+    return 1
+}
+
+cmd_list() {
+    local def run k mark
+    def=$(default_kernel)
+    run=$(running)
+    echo "Installed kernels (newest first):"
+    while IFS= read -r k; do
+        [ -n "$k" ] || continue
+        mark=""
+        [ "$k" = "$def" ] && mark="$mark [default]"
+        [ "$k" = "$run" ] && mark="$mark [running]"
+        case "$k" in *ogc*) mark="$mark [experimental OGC]";; esac
+        echo "  $k$mark"
+    done < <(all_kernels)
+    if prev=$(previous_kernel); then
+        echo "Previous kernel: $prev"
+    else
+        echo "Previous kernel: none (only one stock kernel installed)"
+    fi
+}
+
+grub_entry_for() {
+    # BLS entry id for /boot/vmlinuz-<kver> (what saved_entry/next_entry
+    # hold on Fedora), falling back to the menu index.
+    local info id
+    info=$(grubby --info="$BOOT/vmlinuz-$1" 2>/dev/null || true)
+    id=$(printf '%s\n' "$info" | awk -F= '/^id=/{gsub(/"/,"",$2); print $2; exit}')
+    [ -n "$id" ] || id=$(printf '%s\n' "$info" | awk -F= '/^index=/{print $2; exit}')
+    printf '%s' "$id"
+}
+
+cmd_boot_previous() {
+    local once=0 prev idx
+    [ "${1:-}" = "--once" ] && once=1
+    prev=$(previous_kernel) || die "there is no previous stock kernel installed"
+    if [ "${LIBERALIS_KERNEL_DRY_RUN:-0}" = 1 ]; then
+        if [ "$once" -eq 1 ]; then
+            echo "Would run: grub2-reboot <index of $BOOT/vmlinuz-$prev>"
+        else
+            echo "Would run: grubby --set-default=$BOOT/vmlinuz-$prev"
+        fi
+        echo "previous=$prev"
+        return 0
+    fi
+    need_root
+    if [ "$once" -eq 1 ]; then
+        idx=$(grub_entry_for "$prev")
+        [ -n "$idx" ] || die "no boot entry found for $prev"
+        grub2-reboot "$idx"
+        echo "Next boot (only) will use $prev. Reboot when ready."
+        echo "After that, your normal default ($(default_kernel)) is used again."
+    else
+        grubby --set-default="$BOOT/vmlinuz-$prev"
+        echo "Default kernel is now $prev. Undo with: sudo liberalis-kernel restore-default"
+    fi
+}
+
+cmd_restore_default() {
+    local newest
+    newest=$(stock_kernels | head -n 1)
+    [ -n "$newest" ] || die "no stock kernel found"
+    if [ "${LIBERALIS_KERNEL_DRY_RUN:-0}" = 1 ]; then
+        echo "Would run: grubby --set-default=$BOOT/vmlinuz-$newest"
+        return 0
+    fi
+    need_root
+    grubby --set-default="$BOOT/vmlinuz-$newest"
+    command -v grub2-editenv >/dev/null 2>&1 && grub2-editenv - unset next_entry || true
+    echo "Default kernel is now the newest stock kernel: $newest"
+}
+
+cmd_ogc_remove() {
+    need_root
+    local evrs
+    evrs=$(rpm -qa 'kernel*' --qf '%{NAME}-%{VERSION}-%{RELEASE}\n' | grep -- '-ogc' || true)
+    [ -n "$evrs" ] || { echo "No OGC kernel packages are installed."; return 0; }
+    case "$(running)" in
+        *ogc*) die "you are running the OGC kernel; reboot into the normal kernel first (or run restore-default and reboot)";;
+    esac
+    cmd_restore_default
+    echo "Removing:"
+    # shellcheck disable=SC2086
+    printf '  %s\n' $evrs
+    # shellcheck disable=SC2086
+    dnf -y remove $evrs
+    rm -f /etc/liberalis/experimental/ogc-kernel
+    echo "Done. Default: $(default_kernel)"
+}
+
+cmd_staggering_status() {
+    if [ -e /etc/dnf/repos.override.d/80-liberalis-kernel-staggering.repo ]; then
+        echo "Staggered kernels: ON (kernel* excluded from system updates; see /usr/share/liberalis/kernel-staggering/README)"
+    else
+        echo "Staggered kernels: off (V1.1 default: kernels come straight from system updates)"
+    fi
+}
+
+case "${1:-}" in
+    list|"") cmd_list ;;
+    boot-previous) shift; cmd_boot_previous "${1:-}" ;;
+    set-default-previous) cmd_boot_previous ;;
+    restore-default) cmd_restore_default ;;
+    ogc-remove) cmd_ogc_remove ;;
+    staggering-status) cmd_staggering_status ;;
+    -h|--help|help) sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//' ;;
+    *) die "unknown command '$1' (try --help)" ;;
+esac

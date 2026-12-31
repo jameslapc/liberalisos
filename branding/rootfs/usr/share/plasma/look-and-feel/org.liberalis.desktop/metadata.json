@@ -1,0 +1,12 @@
+{
+    "KPackageStructure": "Plasma/LookAndFeel",
+    "KPlugin": {
+        "Authors": [{"Name": "LiberalisOS project"}],
+        "Category": "",
+        "Description": "LiberalisOS default look",
+        "Id": "org.liberalis.desktop",
+        "License": "GPL-3.0-or-later",
+        "Name": "Liberalis",
+        "Website": "https://liberalislinux.org/"
+    }
+}

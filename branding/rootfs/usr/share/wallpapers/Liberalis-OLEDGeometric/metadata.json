@@ -1,0 +1,12 @@
+{
+  "KPlugin": {
+    "Id": "Liberalis-OLEDGeometric",
+    "Name": "Liberalis OLED Geometric",
+    "Authors": [
+      {
+        "Name": "LiberalisOS project"
+      }
+    ],
+    "License": "GPL-3.0-or-later"
+  }
+}

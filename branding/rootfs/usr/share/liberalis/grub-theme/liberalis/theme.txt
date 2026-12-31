@@ -1,0 +1,69 @@
+# LiberalisOS GRUB theme (placeholder art; magenta #E0218A on #151515)
+# Fonts are .pf2 files generated at install by liberalis-apply-grub-theme from
+# DejaVu Sans / DejaVu Sans Mono. grub2-mkfont names them "<family> Regular <size>"
+# or "<family> Bold <size>" (from the font flags, not the TTF style name "Book"),
+# so the names below must say Regular. Missing fonts fall back to unicode.pf2.
+
+title-text: ""
+desktop-image: "background.png"
+desktop-image-scale-method: "stretch"
+desktop-color: "#151515"
+terminal-font: "DejaVu Sans Mono Regular 14"
+terminal-box: "menu_*.png"
+message-font: "DejaVu Sans Regular 16"
+message-color: "#E6E6E6"
+
++ boot_menu {
+    left = 15%
+    width = 70%
+    top = 28%
+    height = 48%
+    item_font = "DejaVu Sans Regular 16"
+    item_color = "#B8B8B8"
+    selected_item_font = "DejaVu Sans Bold 16"
+    selected_item_color = "#FFFFFF"
+    selected_item_pixmap_style = "select_*.png"
+    menu_pixmap_style = "menu_*.png"
+    item_height = 36
+    item_padding = 14
+    item_spacing = 6
+    icon_width = 0
+    icon_height = 0
+    item_icon_space = 0
+    scrollbar = true
+    scrollbar_width = 6
+    scrollbar_thumb = "slider_*.png"
+}
+
++ progress_bar {
+    id = "__timeout__"
+    left = 28%
+    width = 44%
+    top = 80%
+    height = 4
+    fg_color = "#E0218A"
+    bg_color = "#2A2A2A"
+    border_color = "#2A2A2A"
+    show_text = false
+}
+
++ label {
+    id = "__timeout__"
+    left = 0
+    width = 100%
+    top = 82%
+    align = "center"
+    color = "#9A9A9A"
+    font = "DejaVu Sans Regular 12"
+    text = "Booting in %d seconds"
+}
+
++ label {
+    left = 0
+    width = 100%
+    top = 94%
+    align = "center"
+    color = "#6A6A6A"
+    font = "DejaVu Sans Regular 12"
+    text = "Enter: boot   E: edit entry   C: GRUB command line"
+}

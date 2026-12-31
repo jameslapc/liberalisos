@@ -1,0 +1,1088 @@
+#!/bin/bash
+# liberalis-power-session: Liberalis V1.2 per-user battery/AC tweaks. Runs in
+# the Plasma session as the systemd user service liberalis-power-session
+# (enabled for every user). Watches UPower on the system bus and, when the
+# laptop goes on battery or back on AC:
+#
+#   * Baloo (KDE file indexer): `balooctl6 suspend` on battery, `resume` on AC.
+#     Default ON. Only resumes what it paused itself, so a manual suspend
+#     stays. (Baloo already skips content indexing on battery by itself;
+#     this also stops the file-name indexing and its SSD wake-ups.)
+#   * Internal screen refresh rate: 60 Hz on battery, the highest rate at the
+#     same resolution on AC, with kscreen-doctor. Default OFF (opt-in: a mode
+#     change blanks the panel for a moment, and KDE also remembers the mode).
+#
+# Hotfix 1.2.6.1-60hz-resume (on top of V1.2.6; does not bump BUILD_ID):
+#   After resume-from-sleep, kscreen-doctor can briefly report no outputs
+#   (kwin/amdgpu are still coming back). refresh_apply retries until a
+#   connected internal panel appears, for up to 15 s, and logs each skip.
+#   The target mode is chosen from the JSON by resolution + refresh and
+#   set by the id from that same snapshot (the name is only for the log:
+#   WxH@R (id N)). ~3 s after a set,
+#   -j is read again; if KWin reverted the mode, it is set once more.
+#   On logind PrepareForSleep(false) the tweaks are applied again even if
+#   the power source did not change. If either gdbus monitor pipeline
+#   exits, the service exits non-zero so systemd can restart it.
+#   LC_ALL=C is not exported. After a successful mode change, hideOsd is
+#   called only if org.kde.kscreen.osdService is already on the bus.
+#
+# Settings: ~/.config/liberalis/power-session.conf (KEY=value lines)
+#   PAUSE_BALOO=1        1 = pause Baloo on battery (default), 0 = never
+#   SWITCH_REFRESH=0     1 = 60 Hz on battery / max on AC, 0 = leave it (default)
+# Change them with: liberalis-power baloo on|off, liberalis-power refresh on|off
+#
+# Hotfix 1.2.6.2-brightness-resync (on top of 1.2.6.1; does not bump BUILD_ID):
+#   After resume, PowerDevil can leave its idle-dim factor (0.3) stuck on
+#   the panel: KDE Brightness looks right but amdgpu_bl* is ~30% of the
+#   expected value, and SetBrightness cannot fix it. If a mismatch is
+#   still there after two reads 3 s apart, and we are within the action
+#   window of resume, unlock, or startup, restart
+#   plasma-powerdevil.service once (rate-limited). The window is 90 s, or
+#   min(90, DimDisplayIdleTimeoutSec-10) when dimming is enabled in
+#   ~/.config/powerdevilrc for the active profile and the timeout is
+#   short. AC-attach and nvidia_* (dgpu-return) triggers are optional
+#   and default OFF (BRIGHTNESS_EXTRA_TRIGGERS=1 in
+#   ~/.config/liberalis/power-session.conf to enable). Skip when the
+#   internal output has HDR on or brightness is not backlight-backed
+#   (kscreen-doctor -j field "hdr"). Never writes sysfs. Skips while
+#   org.freedesktop.ScreenSaver GetActive is true and re-runs once on
+#   ActiveChanged(false). GetSessionIdleTime is not used (unsupported
+#   on this Wayland session). No udev rule, no root guard.
+#   A PowerDevil restart drops inhibitions; apps must re-register them.
+#
+#   liberalis-power-session            watch (what the user service runs)
+#   liberalis-power-session --once     apply for the current source and exit
+#   liberalis-power-session --brightness-resync [reason]
+#                                  check KDE vs panel; restart PowerDevil if a stuck dim persists
+#
+# Additional settings in ~/.config/liberalis/power-session.conf:
+#   BRIGHTNESS_EXTRA_TRIGGERS=0   1 = also check after AC attach / nvidia_* edge
+set -uo pipefail
+# Do not export LC_ALL=C. kscreen-doctor and balooctl6 are Qt programs and
+# need a UTF-8 locale. Inherit LANG from the graphical session
+# (on the G14: en_US.UTF-8, WAYLAND_DISPLAY=wayland-1).
+LIB=${LIBERALIS_POWER_LIB:-/usr/libexec/liberalis/liberalis-power-lib.sh}
+# shellcheck source-path=SCRIPTDIR source=liberalis-power-lib.sh
+. "$LIB"
+
+CONF="${XDG_CONFIG_HOME:-$HOME/.config}/liberalis/power-session.conf"
+RUNTIME=${XDG_RUNTIME_DIR:-/tmp}/liberalis-power
+BALOO_MARK="$RUNTIME/baloo-paused-by-liberalis"
+APPLY_LOCK="$RUNTIME/apply.lock"
+PIDS_FILE="$RUNTIME/monitor.pids"
+mkdir -p "$RUNTIME" 2>/dev/null || true
+
+REFRESH_WAIT_SEC=${LIBERALIS_REFRESH_WAIT_SEC:-15}
+REFRESH_RETRY_SEC=${LIBERALIS_REFRESH_RETRY_SEC:-1}
+KSCREEN_JSON_TIMEOUT=${LIBERALIS_KSCREEN_JSON_TIMEOUT:-5}
+RECHECK_SEC=${LIBERALIS_RECHECK_SEC:-3}
+BRIGHTNESS_BUS_TIMEOUT=${LIBERALIS_BRIGHTNESS_BUS_TIMEOUT:-3}
+BRIGHTNESS_WINDOW_SEC=${LIBERALIS_BRIGHTNESS_WINDOW_SEC:-60}
+BRIGHTNESS_POLL_SEC=${LIBERALIS_BRIGHTNESS_POLL_SEC:-2}
+BRIGHTNESS_ACTION_WINDOW_SEC=${LIBERALIS_BRIGHTNESS_ACTION_WINDOW_SEC:-90}
+BRIGHTNESS_PERSIST_SEC=${LIBERALIS_BRIGHTNESS_PERSIST_SEC:-3}
+POWERDEVIL_RESTART_WAIT_SEC=${LIBERALIS_POWERDEVIL_RESTART_WAIT_SEC:-6}
+POWERDEVIL_RESTART_TIMEOUT=${LIBERALIS_POWERDEVIL_RESTART_TIMEOUT:-20}
+POWERDEVIL_RESTART_MIN_SEC=${LIBERALIS_POWERDEVIL_RESTART_MIN_SEC:-120}
+POWERDEVIL_RESTART_MAX_HOUR=${LIBERALIS_POWERDEVIL_RESTART_MAX_HOUR:-3}
+BACKLIGHT_SYSFS=${LIBERALIS_BACKLIGHT_SYSFS:-/sys}
+# If LIBERALIS_BRIGHTNESS_ACTION_WINDOW_SEC is set (even to 0), it wins
+# over the powerdevilrc-derived window (L-3).
+if [ "${LIBERALIS_BRIGHTNESS_ACTION_WINDOW_SEC+set}" = set ]; then
+    ACTION_WINDOW_FROM_ENV=1
+else
+    ACTION_WINDOW_FROM_ENV=0
+fi
+# dgpu-return and AC triggers default OFF (L-2). resume/unlock/startup stay on.
+BRIGHTNESS_EXTRA_TRIGGERS=${LIBERALIS_BRIGHTNESS_EXTRA_TRIGGERS:-}
+POWERDEVILRC=${LIBERALIS_POWERDEVILRC:-${XDG_CONFIG_HOME:-$HOME/.config}/powerdevilrc}
+# Filled by load_brightness_settings from powerdevilrc + ProfileDefaults.
+DIM_WINDOW_AC=90
+DIM_WINDOW_BAT=90
+PENDING_BRIGHTNESS="$RUNTIME/brightness-pending"
+NVIDIA_SEEN="$RUNTIME/nvidia-seen"
+WINDOW_STAMP="$RUNTIME/brightness-window"
+RESTART_LOG="$RUNTIME/powerdevil-restarts"
+SCREENSAVER_DEST=org.freedesktop.ScreenSaver
+SCREENSAVER_IFACE=org.freedesktop.ScreenSaver
+# Filled by screensaver_pick_path / logind_display_session_path.
+SCREENSAVER_PATH=""
+LOGIN_SESSION_PATH=""
+
+log() { printf '%s\n' "$*" >&2; }
+
+# Classify one line from `gdbus monitor` on org.freedesktop.login1.
+# Prints "resume", "sleep", or nothing.
+logind_event() {
+    case "$1" in
+        *PrepareForSleep*'(false'*) printf resume ;;
+        *PrepareForSleep*'(true'*)  printf sleep ;;
+    esac
+}
+
+record_pid() {
+    mkdir -p "$RUNTIME" 2>/dev/null || true
+    printf '%s\n' "$1" >>"$PIDS_FILE"
+}
+
+kill_monitors() {
+    local pid
+    [ -f "$PIDS_FILE" ] || return 0
+    while read -r pid; do
+        case "$pid" in
+            ''|*[!0-9]*) continue ;;
+        esac
+        kill "$pid" 2>/dev/null || true
+    done <"$PIDS_FILE"
+}
+
+baloo_cmd() {
+    if command -v balooctl6 >/dev/null 2>&1; then echo balooctl6
+    elif command -v balooctl >/dev/null 2>&1; then echo balooctl
+    fi
+}
+
+baloo_apply() {  # battery|ac
+    local b status
+    b=$(baloo_cmd)
+    [ -n "$b" ] || return 0
+    if [ "$1" = battery ]; then
+        [ "$(lp_conf_get PAUSE_BALOO 1 "$CONF")" = 1 ] || return 0
+        status=$(timeout 10 "$b" status 2>&1 9>&- || true)
+        case "$status" in
+            *"is currently disabled"*|*"not running"*) return 0 ;;
+            *uspended*) return 0 ;;
+        esac
+        if timeout 10 "$b" suspend >/dev/null 2>&1 9>&-; then
+            : >"$BALOO_MARK"
+            log "on battery: Baloo file indexing paused"
+        fi
+    elif [ -e "$BALOO_MARK" ]; then
+        timeout 10 "$b" resume >/dev/null 2>&1 9>&- && log "on AC: Baloo file indexing resumed"
+        rm -f "$BALOO_MARK"
+    fi
+}
+
+# JSON helper: is_internal / has_internal / pick (stdout: KEY=value lines).
+# Internal panel: type 7 or "Panel" (libkscreen Output::Type; eDP-1 on the
+# G14 is type 7), else name prefix eDP/LVDS/DSI.
+kscreen_py_pick() {
+    python3 -c '
+import json, sys
+
+def is_internal(o):
+    typ = o.get("type")
+    if typ == 7 or str(typ).lower() == "panel":
+        return True
+    name = str(o.get("name") or "")
+    return name.startswith(("eDP", "LVDS", "DSI"))
+
+def label(m):
+    size = m.get("size") or {}
+    w, h = size.get("width"), size.get("height")
+    r = float(m.get("refreshRate") or 0)
+    name = str(m.get("name") or "")
+    if name:
+        return name
+    if w and h:
+        if abs(r - round(r)) < 0.05:
+            return "%sx%s@%d" % (w, h, int(round(r)))
+        return "%sx%s@%.2f" % (w, h, r)
+    return "id %s" % m.get("id")
+
+def internals(data):
+    out = []
+    for o in data.get("outputs") or []:
+        if o.get("connected") and o.get("enabled") and is_internal(o):
+            out.append(o)
+    return out
+
+cmd = sys.argv[1]
+raw = sys.stdin.read()
+try:
+    data = json.loads(raw) if raw.strip() else {}
+except ValueError:
+    sys.exit(1)
+
+if cmd == "has":
+    sys.exit(0 if internals(data) else 1)
+
+if cmd == "software":
+    # Exit 0 when the internal output is in HDR or brightness is not
+    # backlight-backed. libkscreen ConfigSerializer (v6.8.3
+    # configserializer.cpp) only emits "hdr" / "sdr-brightness" when
+    # Capability::HighDynamicRange is set, and "brightness" when
+    # Capability::BrightnessControl is set. On the G14, kscreen-doctor -j
+    # has brightness=0.55 and no "hdr" key (HDR: incapable). Missing
+    # evidence fails open (exit 1) so we still run the dim check.
+    def truthy(v):
+        if v is True or v == 1:
+            return True
+        if isinstance(v, str) and v.strip().lower() in (
+            "true", "enable", "enabled", "on", "1", "yes",
+        ):
+            return True
+        return False
+    for o in internals(data):
+        if truthy(o.get("hdr")) or truthy(o.get("hdrEnabled")):
+            sys.exit(0)
+        if "sdr-brightness" in o and "brightness" not in o:
+            sys.exit(0)
+        backend = str(o.get("brightnessBackend") or "").lower()
+        if backend in ("software", "compositor", "kwin"):
+            sys.exit(0)
+        if truthy(o.get("softwareBrightness")):
+            sys.exit(0)
+        sys.exit(1)
+    sys.exit(1)
+
+want = sys.argv[2] if len(sys.argv) > 2 else "battery"
+found = False
+for o in internals(data):
+    name = str(o.get("name") or "")
+    modes = o.get("modes") or []
+    cur = next((m for m in modes if str(m.get("id")) == str(o.get("currentModeId"))), None)
+    if not cur:
+        continue
+    same = [m for m in modes if m.get("size") == cur.get("size")]
+    if want == "battery":
+        near60 = [m for m in same if 59.0 <= float(m.get("refreshRate") or 0) < 61.0]
+        pick = min(near60, key=lambda m: abs(float(m["refreshRate"]) - 60.0)) if near60 else None
+    else:
+        pick = max(same, key=lambda m: float(m.get("refreshRate") or 0)) if same else None
+    if not pick:
+        continue
+    found = True
+    print("name=%s" % name)
+    print("current_id=%s" % cur.get("id"))
+    print("current_label=%s" % label(cur))
+    print("target_id=%s" % pick.get("id"))
+    print("target_label=%s" % label(pick))
+    # Always set by the id from this same JSON snapshot (two modes can
+    # share a WxH@R name; kscreen-doctor would take the first name match).
+    # The name is only used in the log line.
+    print("cmd=output.%s.mode.%s" % (name, pick.get("id")))
+    print("changed=%s" % ("1" if str(pick.get("id")) != str(cur.get("id")) else "0"))
+    break
+sys.exit(0 if found else 1)
+' "$@" 9>&-
+}
+
+kscreen_has_internal() {
+    printf '%s' "$1" | kscreen_py_pick has
+}
+
+# True when kscreen-doctor -j says the internal output is in HDR or
+# brightness is not backlight-backed. Uses the same timeout / fd-9
+# close as kscreen_get_json. A missing or unreadable JSON fails open.
+kscreen_skip_software_brightness() {
+    local json
+    if [ -n "${LIBERALIS_KSCREEN_JSON:-}" ] && [ -r "${LIBERALIS_KSCREEN_JSON}" ]; then
+        json=$(cat "${LIBERALIS_KSCREEN_JSON}" 2>/dev/null || true)
+    else
+        json=$(kscreen_get_json)
+    fi
+    [ -n "$json" ] || return 1
+    printf '%s' "$json" | kscreen_py_pick software
+}
+
+kscreen_pick() {  # json on stdin; $1 = battery|ac
+    kscreen_py_pick pick "$1"
+}
+
+kscreen_get_json() {
+    timeout "$KSCREEN_JSON_TIMEOUT" kscreen-doctor -j 2>/dev/null 9>&- || true
+}
+
+# hideOsd only if the OSD service is already on the session bus, so we do
+# not D-Bus-activate kscreen_osd_service just to hide nothing (L-1).
+kscreen_hide_osd() {
+    command -v gdbus >/dev/null 2>&1 || return 0
+    local owned
+    owned=$(timeout 3 gdbus call --session \
+        --dest org.freedesktop.DBus \
+        --object-path /org/freedesktop/DBus \
+        --method org.freedesktop.DBus.NameHasOwner \
+        org.kde.kscreen.osdService 2>/dev/null 9>&- || true)
+    case "$owned" in
+        *true*) ;;
+        *) return 0 ;;
+    esac
+    timeout 3 gdbus call --session \
+        --dest org.kde.kscreen.osdService \
+        --object-path /org/kde/kscreen/osdService \
+        --method org.kde.kscreen.osdService.hideOsd >/dev/null 2>&1 9>&- || true
+}
+
+kscreen_wait_internal_json() {  # $1 = battery|ac
+    local src=$1 json="" started now elapsed try=0
+    started=$(date +%s)
+    while true; do
+        try=$((try + 1))
+        json=$(kscreen_get_json)
+        if [ -n "$json" ] && kscreen_has_internal "$json"; then
+            if [ "$try" -gt 1 ]; then
+                now=$(date +%s)
+                elapsed=$((now - started))
+                log "on $src: internal panel visible after ${elapsed}s (try $try)"
+            fi
+            printf '%s' "$json"
+            return 0
+        fi
+        now=$(date +%s)
+        elapsed=$((now - started))
+        if [ "$elapsed" -ge "$REFRESH_WAIT_SEC" ]; then
+            if [ -z "$json" ]; then
+                log "on $src: kscreen-doctor -j failed or empty after ${elapsed}s; refresh switch skipped"
+            else
+                log "on $src: no internal output after ${elapsed}s; refresh switch skipped"
+            fi
+            return 1
+        fi
+        log "on $src: kscreen has no internal output yet; retrying (${elapsed}s, try $try)"
+        sleep "$REFRESH_RETRY_SEC"
+    done
+}
+
+kscreen_apply_cmd() {  # $1=src  $2=cmd  $3=label
+    # shellcheck disable=SC2086
+    if timeout 15 kscreen-doctor $2 >/dev/null 2>&1 9>&-; then
+        kscreen_hide_osd
+        log "on $1: screen mode set ($3)"
+        return 0
+    fi
+    log "on $1: kscreen-doctor $2 failed"
+    return 1
+}
+
+# Pick the target by resolution+refresh from JSON (M-1). If already there,
+# do nothing (idempotent, L-4). After a successful set, wait RECHECK_SEC
+# and set once more if KWin put the old mode back.
+refresh_apply() {  # battery|ac
+    [ "$(lp_conf_get SWITCH_REFRESH 0 "$CONF")" = 1 ] || return 0
+    command -v kscreen-doctor >/dev/null 2>&1 || { log "kscreen-doctor not found; refresh switch skipped"; return 0; }
+    command -v python3 >/dev/null 2>&1 || return 0
+    local json pick cmd label changed tid json2 pick2 cmd2 label2 changed2 tid2
+    json=$(kscreen_wait_internal_json "$1") || return 0
+    pick=$(printf '%s' "$json" | kscreen_pick "$1") || { log "on $1: no matching refresh mode; refresh switch skipped"; return 0; }
+    cmd=$(printf '%s\n' "$pick" | sed -n 's/^cmd=//p')
+    label=$(printf '%s\n' "$pick" | sed -n 's/^target_label=//p')
+    changed=$(printf '%s\n' "$pick" | sed -n 's/^changed=//p')
+    tid=$(printf '%s\n' "$pick" | sed -n 's/^target_id=//p')
+    [ -n "$cmd" ] || return 0
+    label="${label:-?} (id ${tid:-?})"
+    if [ "$changed" != 1 ]; then
+        return 0
+    fi
+    kscreen_apply_cmd "$1" "$cmd" "$label" || return 0
+    sleep "$RECHECK_SEC"
+    json2=$(kscreen_get_json)
+    if [ -z "$json2" ] || ! kscreen_has_internal "$json2"; then
+        log "on $1: could not re-read outputs after set; leaving the first set as-is"
+        return 0
+    fi
+    pick2=$(printf '%s' "$json2" | kscreen_pick "$1") || return 0
+    changed2=$(printf '%s\n' "$pick2" | sed -n 's/^changed=//p')
+    [ "$changed2" = 1 ] || return 0
+    cmd2=$(printf '%s\n' "$pick2" | sed -n 's/^cmd=//p')
+    label2=$(printf '%s\n' "$pick2" | sed -n 's/^target_label=//p')
+    tid2=$(printf '%s\n' "$pick2" | sed -n 's/^target_id=//p')
+    [ -n "$cmd2" ] || return 0
+    label2="${label2:-?} (id ${tid2:-?})"
+    log "KWin changed the mode back after resume; set again"
+    kscreen_apply_cmd "$1" "$cmd2" "$label2" || true
+}
+
+
+
+
+# ---- KDE brightness / stale PowerDevil dim (1.2.6.2) -------------------------
+# Detect a stuck idle-dim (panel ~30% of KDE's value) after resume / dGPU
+# return and restart plasma-powerdevil.service once. Never writes
+# /sys/class/backlight, never sets a brightness value.
+
+bus_run() {  # bounded timeout, do not inherit the apply lock
+    timeout "$BRIGHTNESS_BUS_TIMEOUT" "$@" 9>&-
+}
+
+bus_run_user() {
+    bus_run busctl --user "$@"
+}
+
+bus_run_system() {
+    bus_run busctl "$@"
+}
+
+screensaver_pick_path() {
+    local path out
+    if [ -n "$SCREENSAVER_PATH" ]; then
+        printf '%s\n' "$SCREENSAVER_PATH"
+        return 0
+    fi
+    command -v busctl >/dev/null 2>&1 || return 1
+    for path in /ScreenSaver /org/freedesktop/ScreenSaver; do
+        out=$(bus_run_user call "$SCREENSAVER_DEST" "$path" "$SCREENSAVER_IFACE" GetActive 2>/dev/null) || continue
+        case "$out" in
+            *true*|*false*)
+                SCREENSAVER_PATH=$path
+                printf '%s\n' "$path"
+                return 0
+                ;;
+        esac
+    done
+    return 1
+}
+
+logind_display_session_path() {
+    local sid raw path
+    if [ -n "$LOGIN_SESSION_PATH" ]; then
+        printf '%s\n' "$LOGIN_SESSION_PATH"
+        return 0
+    fi
+    command -v loginctl >/dev/null 2>&1 || return 1
+    command -v busctl >/dev/null 2>&1 || return 1
+    sid=$(bus_run loginctl show-user "${USER:-$(id -un)}" -p Display --value 2>/dev/null) || return 1
+    case "$sid" in
+        ''|*[!A-Za-z0-9_-]*) return 1 ;;
+    esac
+    raw=$(bus_run_system call org.freedesktop.login1 /org/freedesktop/login1 \
+        org.freedesktop.login1.Manager GetSession s "$sid" 2>/dev/null) || return 1
+    path=$(printf '%s' "$raw" | grep -o '/org/freedesktop/login1/session/[^" ]*' | head -n 1)
+    [ -n "$path" ] || return 1
+    LOGIN_SESSION_PATH=$path
+    printf '%s\n' "$path"
+}
+
+# 0 = locked / locker active. Uses ScreenSaver GetActive, not GetSessionIdleTime
+# (that method returns "not supported on this platform" on this Wayland session).
+# Falls back to LockedHint on the resolved logind display session, never session/auto.
+session_locked() {
+    local out path
+    case "${LIBERALIS_SESSION_LOCKED:-}" in
+        yes|true|1) return 0 ;;
+        no|false|0) return 1 ;;
+    esac
+    command -v busctl >/dev/null 2>&1 || return 1
+    if path=$(screensaver_pick_path); then
+        out=$(bus_run_user call "$SCREENSAVER_DEST" "$path" "$SCREENSAVER_IFACE" GetActive 2>/dev/null) || return 1
+        case "$out" in
+            *true*) return 0 ;;
+            *) return 1 ;;
+        esac
+    fi
+    path=$(logind_display_session_path) || return 1
+    out=$(bus_run_system get-property org.freedesktop.login1 "$path" \
+        org.freedesktop.login1.Session LockedHint 2>/dev/null) || return 1
+    case "$out" in
+        *true*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+mark_brightness_window() {
+    mkdir -p "$RUNTIME" 2>/dev/null || true
+    date +%s >"$WINDOW_STAMP"
+}
+
+# Window length for the active source: 90 s if dimming is disabled
+# or the idle timeout is long; otherwise min(90, timeout-10) (L-3).
+# Floored at 1 s so a very short timeout does not disable the fix.
+dim_window_from() {  # enabled_str timeout_str
+    local en=$1 to=$2 w
+    case "$(printf '%s' "$en" | tr 'A-Z' 'a-z')" in
+        true|yes|1|on) ;;
+        *) printf 90; return ;;
+    esac
+    if [ -z "$to" ] || ! [ "$to" -eq "$to" ] 2>/dev/null; then
+        printf 90
+        return
+    fi
+    w=$((to - 10))
+    [ "$w" -lt 1 ] && w=1
+    [ "$w" -gt 90 ] && w=90
+    printf '%s' "$w"
+}
+
+# Read ~/.config/powerdevilrc [AC][Display] and [Battery][Display].
+# Keys on the G14: DimDisplayWhenIdle, DimDisplayIdleTimeoutSec
+# (Battery currently has DimDisplayWhenIdle=false and no timeout;
+#  AC has no section, so ProfileDefaults apply: idle=true, 300 s).
+# Defaults from PowerDevil v6.8.3 ProfileDefaults (desktop, not mobile):
+#   DimDisplayWhenIdle=true; timeout AC=300, Battery=120, LowBattery=60.
+load_brightness_settings() {
+    local file section key val ac_en ac_to bat_en bat_to line
+    if [ -n "${LIBERALIS_BRIGHTNESS_EXTRA_TRIGGERS:-}" ]; then
+        BRIGHTNESS_EXTRA_TRIGGERS=$LIBERALIS_BRIGHTNESS_EXTRA_TRIGGERS
+    else
+        BRIGHTNESS_EXTRA_TRIGGERS=$(lp_conf_get BRIGHTNESS_EXTRA_TRIGGERS 0 "$CONF")
+    fi
+    file=${LIBERALIS_POWERDEVILRC:-$POWERDEVILRC}
+    ac_en=true
+    ac_to=300
+    bat_en=true
+    bat_to=120
+    if [ -r "$file" ]; then
+        section=
+        while IFS= read -r line || [ -n "$line" ]; do
+            line=${line%%#*}
+            line=$(printf '%s' "$line" | tr -d '\r')
+            case "$line" in
+                '[AC][Display]'*) section=ac ;;
+                '[Battery][Display]'*) section=bat ;;
+                '['*) section= ;;
+                *=*)
+                    key=${line%%=*}
+                    val=${line#*=}
+                    key=$(printf '%s' "$key" | tr -d ' \t')
+                    case "$section $key" in
+                        'ac DimDisplayWhenIdle') ac_en=$val ;;
+                        'ac DimDisplayIdleTimeoutSec') ac_to=$val ;;
+                        'bat DimDisplayWhenIdle') bat_en=$val ;;
+                        'bat DimDisplayIdleTimeoutSec') bat_to=$val ;;
+                    esac
+                    ;;
+            esac
+        done <"$file"
+    fi
+    DIM_WINDOW_AC=$(dim_window_from "$ac_en" "$ac_to")
+    DIM_WINDOW_BAT=$(dim_window_from "$bat_en" "$bat_to")
+}
+
+action_window_sec() {
+    if [ "${ACTION_WINDOW_FROM_ENV:-0}" = 1 ]; then
+        printf '%s' "$BRIGHTNESS_ACTION_WINDOW_SEC"
+        return
+    fi
+    case "$(lp_source 2>/dev/null || true)" in
+        ac) printf '%s' "$DIM_WINDOW_AC" ;;
+        *)  printf '%s' "$DIM_WINDOW_BAT" ;;
+    esac
+}
+
+extra_triggers_on() {
+    case "$BRIGHTNESS_EXTRA_TRIGGERS" in
+        1|yes|YES|true|TRUE|on|ON) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+in_brightness_window() {
+    local then now win
+    win=$(action_window_sec)
+    [ "$win" -gt 0 ] 2>/dev/null || return 1
+    [ -f "$WINDOW_STAMP" ] || return 1
+    then=$(tr -cd '0-9' <"$WINDOW_STAMP")
+    [ -n "$then" ] || return 1
+    now=$(date +%s)
+    [ $((now - then)) -le "$win" ]
+}
+
+kde_internal_path() {
+    local raw name path isint
+    raw=$(bus_run_user get-property org.kde.ScreenBrightness \
+        /org/kde/ScreenBrightness org.kde.ScreenBrightness DisplaysDBusNames 2>/dev/null) || return 1
+    while IFS= read -r name; do
+        [ -n "$name" ] || continue
+        path="/org/kde/ScreenBrightness/$name"
+        isint=$(bus_run_user get-property org.kde.ScreenBrightness \
+            "$path" org.kde.ScreenBrightness.Display IsInternal 2>/dev/null) || continue
+        case "$isint" in
+            *true*) printf '%s\n' "$path"; return 0 ;;
+        esac
+    done < <(printf '%s\n' "$raw" | grep -o '"[^"]*"' | tr -d '"')
+    return 1
+}
+
+busctl_int() {  # property get -> integer
+    local out
+    out=$(bus_run_user get-property "$@") || return 1
+    out=$(printf '%s' "$out" | awk '$1=="i" || $1=="u" {print $2; exit}')
+    case "$out" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    printf '%s\n' "$out"
+}
+
+find_amdgpu_panel() {
+    local d name typ devpath enabled best=""
+    [ -d "$BACKLIGHT_SYSFS/class/backlight" ] || return 1
+    for d in "$BACKLIGHT_SYSFS/class/backlight/"*; do
+        [ -e "$d/brightness" ] && [ -e "$d/max_brightness" ] || continue
+        name=${d##*/}
+        case "$name" in
+            nvidia_*|acpi_video*|nvidia_wmi*) continue ;;
+        esac
+        typ=$(tr -d '\n' <"$d/type" 2>/dev/null || true)
+        devpath=$(readlink -f "$d/device" 2>/dev/null || true)
+        if [ "$typ" = raw ] && { [[ "$devpath" == *-eDP-* ]] || [[ "$name" == amdgpu_bl* ]]; }; then
+            if [ -r "$d/device/enabled" ]; then
+                enabled=$(tr -d '\n' <"$d/device/enabled" 2>/dev/null || true)
+                if [ "$enabled" = enabled ]; then
+                    printf '%s\n' "$d"
+                    return 0
+                fi
+            fi
+            [ -n "$best" ] || best=$d
+        fi
+    done
+    [ -n "$best" ] || return 1
+    printf '%s\n' "$best"
+}
+
+read_int_file() {
+    local v
+    v=$(tr -cd '0-9' <"$1" 2>/dev/null || true)
+    case "$v" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    printf '%s\n' "$v"
+}
+
+nvidia_backlight_present() {
+    local d
+    [ -d "$BACKLIGHT_SYSFS/class/backlight" ] || return 1
+    for d in "$BACKLIGHT_SYSFS/class/backlight/"nvidia_*; do
+        [ -e "$d" ] && return 0
+    done
+    return 1
+}
+
+mark_nvidia_seen() {
+    mkdir -p "$RUNTIME" 2>/dev/null || true
+    if nvidia_backlight_present; then
+        : >"$NVIDIA_SEEN"
+    else
+        rm -f "$NVIDIA_SEEN"
+    fi
+}
+
+# Returns 0 if a new nvidia_* appearance was observed (rising edge).
+nvidia_appeared() {
+    if nvidia_backlight_present; then
+        if [ ! -e "$NVIDIA_SEEN" ]; then
+            : >"$NVIDIA_SEEN"
+            return 0
+        fi
+        return 1
+    fi
+    rm -f "$NVIDIA_SEEN"
+    return 1
+}
+
+panel_expected() {  # kde_value kde_max panel_max -> rounded expected sysfs value
+    local value=$1 kmax=$2 pmax=$3
+    [ "$kmax" -gt 0 ] || return 1
+    [ "$pmax" -gt 0 ] || return 1
+    printf '%s\n' $(( (value * pmax + kmax / 2) / kmax ))
+}
+
+# 0 if the panel is too dim vs KDE: below expected AND
+# (delta > max(2% of max, 10% of expected) OR panel/expected < 0.9).
+# The <0.9 clause catches the stuck 30% idle-dim (72001/240000, 120001/400000).
+panel_too_dim() {  # cur expected pmax
+    local cur=$1 exp=$2 pmax=$3 delta t_max t_exp band
+    [ "$pmax" -gt 0 ] || return 1
+    [ "$exp" -gt 0 ] || return 1
+    [ "$cur" -lt "$exp" ] || return 1
+    delta=$((exp - cur))
+    t_max=$((pmax * 2 / 100))
+    t_exp=$((exp * 10 / 100))
+    if [ "$t_exp" -gt "$t_max" ]; then band=$t_exp; else band=$t_max; fi
+    if [ $((cur * 10)) -lt $((exp * 9)) ]; then
+        return 0
+    fi
+    [ "$delta" -gt "$band" ]
+}
+
+# Reads KDE + panel. Prints: value kmax cur pmax expected pct
+# Returns 1 if KDE cannot be read or is 0.
+read_brightness_tuple() {
+    local path value kmax panel pmax cur expected pct
+    path=$(kde_internal_path) || return 1
+    value=$(busctl_int org.kde.ScreenBrightness "$path" org.kde.ScreenBrightness.Display Brightness) || return 1
+    if [ "$value" -le 0 ]; then
+        return 1
+    fi
+    kmax=$(busctl_int org.kde.ScreenBrightness "$path" org.kde.ScreenBrightness.Display MaxBrightness 2>/dev/null) || kmax=10000
+    [ "$kmax" -gt 0 ] || kmax=10000
+    panel=$(find_amdgpu_panel || true)
+    if [ -z "$panel" ]; then
+        return 1
+    fi
+    pmax=$(read_int_file "$panel/max_brightness") || return 1
+    cur=$(read_int_file "$panel/brightness") || return 1
+    expected=$(panel_expected "$value" "$kmax" "$pmax") || return 1
+    pct=$(( (value * 100 + kmax / 2) / kmax ))
+    printf '%s %s %s %s %s %s\n' "$value" "$kmax" "$cur" "$pmax" "$expected" "$pct"
+}
+
+current_mismatch() {
+    local tuple value kmax cur pmax expected pct
+    # set -- $(cmd) || return 1 does not catch a failed read: set returns 0.
+    tuple=$(read_brightness_tuple) || return 1
+    set -- $tuple
+    value=$1 kmax=$2 cur=$3 pmax=$4 expected=$5 pct=$6
+    panel_too_dim "$cur" "$expected" "$pmax"
+}
+
+# Two reads BRIGHTNESS_PERSIST_SEC apart must both be too dim (idle-dim guard).
+mismatch_persists() {
+    current_mismatch || return 1
+    if [ "$BRIGHTNESS_PERSIST_SEC" -gt 0 ] 2>/dev/null; then
+        sleep "$BRIGHTNESS_PERSIST_SEC"
+    fi
+    current_mismatch
+}
+
+rate_allow_restart() {
+    local now cutoff last count line tmp
+    now=$(date +%s)
+    mkdir -p "$RUNTIME" 2>/dev/null || true
+    cutoff=$((now - 3600))
+    last=0
+    count=0
+    tmp="$RESTART_LOG.tmp"
+    : >"$tmp"
+    if [ -f "$RESTART_LOG" ]; then
+        while read -r line; do
+            case "$line" in
+                ''|*[!0-9]*) continue ;;
+            esac
+            if [ "$line" -ge "$cutoff" ]; then
+                printf '%s\n' "$line" >>"$tmp"
+                count=$((count + 1))
+                last=$line
+            fi
+        done <"$RESTART_LOG"
+    fi
+    mv -f "$tmp" "$RESTART_LOG"
+    if [ "$last" -gt 0 ] && [ $((now - last)) -lt "$POWERDEVIL_RESTART_MIN_SEC" ]; then
+        return 1
+    fi
+    if [ "$count" -ge "$POWERDEVIL_RESTART_MAX_HOUR" ]; then
+        return 1
+    fi
+    return 0
+}
+
+record_restart() {
+    mkdir -p "$RUNTIME" 2>/dev/null || true
+    date +%s >>"$RESTART_LOG"
+}
+
+restart_powerdevil() {  # reason
+    local reason=$1 tuple value kmax cur pmax expected pct rc
+    if ! command -v systemctl >/dev/null 2>&1; then
+        log "$reason: powerdevil restart skipped (systemctl not found)"
+        return 0
+    fi
+    if ! rate_allow_restart; then
+        log "$reason: powerdevil restart skipped (rate limited)"
+        return 0
+    fi
+    record_restart
+    if ! timeout "$POWERDEVIL_RESTART_TIMEOUT" systemctl --user restart plasma-powerdevil.service 9>&- >/dev/null 2>&1; then
+        log "$reason: powerdevil restart failed"
+        return 0
+    fi
+    if [ "$POWERDEVIL_RESTART_WAIT_SEC" -gt 0 ] 2>/dev/null; then
+        sleep "$POWERDEVIL_RESTART_WAIT_SEC"
+    fi
+    if tuple=$(read_brightness_tuple); then
+        set -- $tuple
+        value=$1 kmax=$2 cur=$3 pmax=$4 expected=$5 pct=$6
+        if panel_too_dim "$cur" "$expected" "$pmax"; then
+            log "$reason: still off after powerdevil restart (KDE ${pct}%, panel ${cur}/${pmax}, expected $expected)"
+        else
+            log "$reason: powerdevil restarted: brightness fixed (KDE ${pct}%, panel ${cur}/${pmax})"
+        fi
+    else
+        log "$reason: powerdevil restarted (could not re-read panel to verify)"
+    fi
+}
+
+brightness_resync_body() {  # reason: resume|dgpu-return|unlock|startup
+    local reason=${1:-resync}
+    mkdir -p "$RUNTIME" 2>/dev/null || true
+    if session_locked; then
+        : >"$PENDING_BRIGHTNESS"
+        log "$reason: brightness check skipped (session locked)"
+        return 0
+    fi
+    if ! in_brightness_window; then
+        log "$reason: brightness check skipped (outside post-event window)"
+        return 0
+    fi
+    if kscreen_skip_software_brightness; then
+        log "$reason: brightness check skipped (HDR / software brightness)"
+        return 0
+    fi
+    if ! command -v busctl >/dev/null 2>&1; then
+        log "$reason: brightness check skipped (busctl not found)"
+        return 0
+    fi
+    if ! mismatch_persists; then
+        rm -f "$PENDING_BRIGHTNESS"
+        return 0
+    fi
+    restart_powerdevil "$reason"
+    rm -f "$PENDING_BRIGHTNESS"
+}
+
+brightness_resync() {  # reason
+    mkdir -p "$RUNTIME" 2>/dev/null || true
+    if command -v flock >/dev/null 2>&1; then
+        exec 9>"$APPLY_LOCK"
+        if ! flock -w 10 9; then
+            log "${1:-resync}: brightness check skipped (apply lock busy)"
+            return 0
+        fi
+        brightness_resync_body "$1"
+        flock -u 9 || true
+    else
+        brightness_resync_body "$1"
+    fi
+}
+
+brightness_poll_window() {  # up to WINDOW_SEC, cheap poll for nvidia_* appearance
+    local started now
+    started=$(date +%s)
+    while true; do
+        if nvidia_appeared; then
+            mark_brightness_window
+            brightness_resync dgpu-return
+        fi
+        now=$(date +%s)
+        if [ $((now - started)) -ge "$BRIGHTNESS_WINDOW_SEC" ]; then
+            return 0
+        fi
+        sleep "$BRIGHTNESS_POLL_SEC"
+    done
+}
+
+apply_all() {  # battery|ac
+    local src=$1
+    mkdir -p "$RUNTIME" 2>/dev/null || true
+    if command -v flock >/dev/null 2>&1; then
+        exec 9>"$APPLY_LOCK"
+        if ! flock -w 60 9; then
+            log "apply lock busy; skipping"
+            return 1
+        fi
+    fi
+    baloo_apply "$src"
+    refresh_apply "$src"
+    if command -v flock >/dev/null 2>&1; then
+        flock -u 9 || true
+    fi
+}
+
+if [ "${1:-}" = "--logind-event" ]; then
+    logind_event "${2:-}"
+    printf '\n'
+    exit 0
+fi
+
+load_brightness_settings
+
+if [ "${1:-}" = "--action-window" ]; then
+    # Debug / tests: print the computed windows and the current source.
+    printf 'ac=%s battery=%s current=%s extra=%s
+'         "$DIM_WINDOW_AC" "$DIM_WINDOW_BAT" "$(action_window_sec)"         "$BRIGHTNESS_EXTRA_TRIGGERS"
+    exit 0
+fi
+if [ "${1:-}" = "--brightness-resync" ]; then
+    # Do not touch NVIDIA_SEEN here (L-2): a manual run must not swallow
+    # the watcher's rising edge if nvidia_0 appears at the same moment.
+    if [ "${LIBERALIS_SKIP_MARK_WINDOW:-}" != 1 ]; then
+        mark_brightness_window
+    fi
+    brightness_resync "${2:-resync}"
+    exit 0
+fi
+if [ "${1:-}" = "--poll-nvidia-once" ]; then
+    # Always keep the nvidia-seen edge accurate. Only restart PowerDevil
+    # for dgpu-return when extra triggers are enabled (default off).
+    if nvidia_appeared; then
+        if extra_triggers_on; then
+            mark_brightness_window
+            brightness_resync dgpu-return
+        fi
+    fi
+    exit 0
+fi
+
+LAST=$(lp_source)
+apply_all "$LAST" || true
+# A service restart that lands just after nvidia_0 appeared would otherwise
+# miss the rising edge. One startup resync no-ops if the panel already matches.
+if nvidia_backlight_present; then
+    mark_brightness_window
+    brightness_resync startup
+fi
+mark_nvidia_seen
+[ "${1:-}" = "--once" ] && exit 0
+
+watch_logind() {
+    if ! command -v gdbus >/dev/null 2>&1; then
+        log "gdbus not found; logind monitor unavailable, waiting"
+        sleep infinity
+    fi
+    local fifo line ev
+    fifo="$RUNTIME/logind.fifo"
+    rm -f "$fifo"
+    mkfifo "$fifo"
+    gdbus monitor --system --dest org.freedesktop.login1 \
+        --object-path /org/freedesktop/login1 >"$fifo" 2>/dev/null &
+    record_pid $!
+    while IFS= read -r line; do
+        ev=$(logind_event "$line")
+        case "$ev" in
+            resume)
+                log "resume from sleep: re-apply session tweaks"
+                apply_all "$(lp_source)" || true
+                mark_brightness_window
+                brightness_resync resume
+                # Optional: catch a late nvidia_* add (dGPU restore can take ~22 s).
+                if extra_triggers_on; then
+                    brightness_poll_window &
+                    record_pid $!
+                fi
+                ;;
+        esac
+    done <"$fifo"
+    log "logind monitor pipeline ended"
+    return 1
+}
+
+watch_upower() {
+    local fifo _line rc now
+    fifo="$RUNTIME/upower.fifo"
+    rm -f "$fifo"
+    mkfifo "$fifo"
+    if command -v gdbus >/dev/null 2>&1; then
+        gdbus monitor --system --dest org.freedesktop.UPower \
+            --object-path /org/freedesktop/UPower >"$fifo" 2>/dev/null &
+        record_pid $!
+        # Open the FIFO once. Reopening it every read leaves no reader
+        # while apply_all runs, so gdbus can get SIGPIPE on a burst of
+        # UPower signals and the next open() hangs with no writer (H-1).
+        exec 3<"$fifo"
+        while true; do
+            IFS= read -r -t 60 -u 3 _line
+            rc=$?
+            if [ "$rc" -ne 0 ] && [ "$rc" -le 128 ]; then
+                log "UPower monitor pipeline ended"
+                return 1
+            fi
+            now=$(lp_source)
+            if [ "$now" != "$LAST" ]; then
+                if apply_all "$now"; then
+                    LAST=$now
+                fi
+                if [ "$now" = ac ] && extra_triggers_on; then
+                    # nvidia_0 appears ~10-22 s after the AC/UPower signal.
+                    mark_brightness_window
+                    brightness_poll_window &
+                    record_pid $!
+                fi
+            fi
+            if extra_triggers_on && nvidia_appeared; then
+                mark_brightness_window
+                brightness_resync dgpu-return
+            fi
+        done
+    else
+        log "gdbus not found; UPower monitor unavailable, polling"
+        while true; do
+            sleep 60
+            now=$(lp_source)
+            if [ "$now" != "$LAST" ]; then
+                if apply_all "$now"; then
+                    LAST=$now
+                fi
+                if [ "$now" = ac ] && extra_triggers_on; then
+                    mark_brightness_window
+                    brightness_poll_window &
+                    record_pid $!
+                fi
+            fi
+            if extra_triggers_on && nvidia_appeared; then
+                mark_brightness_window
+                brightness_resync dgpu-return
+            fi
+        done
+    fi
+}
+
+: >"$PIDS_FILE"
+on_term() { kill_monitors; exit 0; }
+trap on_term TERM INT
+trap kill_monitors EXIT
+
+on_unlock_event() {
+    if [ -e "$PENDING_BRIGHTNESS" ]; then
+        # ActiveChanged(false) can arrive before GetActive flips; retry shortly.
+        if session_locked; then
+            sleep 1
+        fi
+        mark_brightness_window
+        brightness_resync unlock
+    fi
+}
+
+watch_session_lock() {
+    if ! command -v gdbus >/dev/null 2>&1; then
+        log "gdbus not found; session lock monitor unavailable, waiting"
+        sleep infinity
+    fi
+    local fifo line path
+    fifo="$RUNTIME/session.fifo"
+    rm -f "$fifo"
+    mkfifo "$fifo"
+    if path=$(screensaver_pick_path); then
+        log "watching $SCREENSAVER_DEST $path for ActiveChanged"
+        gdbus monitor --session --dest "$SCREENSAVER_DEST"             --object-path "$path" >"$fifo" 2>/dev/null &
+        record_pid $!
+        exec 4<"$fifo"
+        while true; do
+            IFS= read -r -u 4 line || break
+            case "$line" in
+                *ActiveChanged*false*|*ActiveChanged*False*)
+                    on_unlock_event
+                    ;;
+            esac
+        done
+    elif path=$(logind_display_session_path); then
+        log "ScreenSaver missing; falling back to logind $path"
+        gdbus monitor --system --dest org.freedesktop.login1             --object-path "$path" >"$fifo" 2>/dev/null &
+        record_pid $!
+        exec 4<"$fifo"
+        while true; do
+            IFS= read -r -u 4 line || break
+            case "$line" in
+                *LockedHint*false*|*LockedHint*False*)
+                    on_unlock_event
+                    ;;
+            esac
+        done
+    else
+        log "no ScreenSaver or logind display session; lock monitor unavailable, waiting"
+        sleep infinity
+    fi
+    log "session lock monitor pipeline ended"
+    return 1
+}
+
+watch_logind &
+record_pid $!
+watch_upower &
+record_pid $!
+watch_session_lock &
+record_pid $!
+
+# If either watcher (or its gdbus) dies, exit non-zero so systemd restarts
+# the service (Restart=on-failure RestartSec=2 on the user unit).
+wait -n
+log "a session monitor ended; exiting so systemd can restart the service"
+exit 1

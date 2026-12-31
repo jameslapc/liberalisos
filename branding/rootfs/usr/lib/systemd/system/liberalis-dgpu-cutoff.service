@@ -1,0 +1,28 @@
+[Unit]
+Description=Liberalis dGPU battery cutoff: boot check and GPU back on at shutdown
+Documentation=file:///usr/share/doc/liberalis-release/RELEASE-NOTES.md
+# V1.2.3: After asusd (it shares the asus_armoury firmware attributes).
+# Do not cut before the display manager: at boot, the battery cut is
+# deferred until ~45s after graphical.target (liberalis-dgpu-after-graphical.timer)
+# so it cannot race asusd or the greeter (that race left a black screen and
+# asusd timed out). On AC, this unit only restores the GPU, after asusd is up.
+# the old display-manager Before= ordering was removed for that reason.
+After=local-fs.target systemd-udev-trigger.service asusd.service cardwired.service
+Before=liberalis-power-source.service
+Wants=asusd.service
+# Skip on a VM or any machine without the ASUS dGPU firmware switch
+# (no errors, no failed units). The files stay installed.
+ConditionPathExists=/sys/class/firmware-attributes/asus-armoury/attributes/dgpu_disable
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# Settle is unused for a battery cut at boot (that is deferred). On AC it
+# keeps the restore from waiting on runtime PM.
+Environment=LIBERALIS_DGPU_SETTLE=0
+ExecStart=/usr/libexec/liberalis/liberalis-dgpu-cutoff boot
+ExecStop=/usr/libexec/liberalis/liberalis-dgpu-cutoff shutdown
+TimeoutSec=120
+
+[Install]
+WantedBy=multi-user.target

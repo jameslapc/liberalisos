@@ -1,0 +1,17 @@
+[Unit]
+Description=Liberalis dGPU battery cutoff: try again (the GPU was busy)
+Documentation=file:///usr/share/doc/liberalis-release/RELEASE-NOTES.md
+# V1.2.6 (review pass 3, L4): ordered after the cutoff unit, so at shutdown
+# a running cut here is stopped before liberalis-dgpu-cutoff.service runs.
+After=asusd.service liberalis-dgpu-cutoff.service
+Wants=asusd.service
+# Skip on a VM or any machine without the ASUS dGPU firmware switch
+# (no errors, no failed units). The files stay installed.
+ConditionPathExists=/sys/class/firmware-attributes/asus-armoury/attributes/dgpu_disable
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/liberalis/liberalis-dgpu-cutoff apply
+# V1.2.6 (review H4): worst case of a cut with every wait timing out is
+# about 4 min (normal: under 10 s); the EXIT trap undoes a half-done cut.
+TimeoutStartSec=300

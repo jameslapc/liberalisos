@@ -1,0 +1,95 @@
+/* SPDX-License-Identifier: LGPL-2.1-or-later */
+/*
+ * Cockpit / Anaconda Web UI branding for LiberalisOS.
+ *
+ * How this file is found (cockpit-ws 372, src/ws/cockpitbranding.c): the Web UI
+ * loads ../../static/branding.css, and cockpit-ws looks it up in
+ *   /usr/share/cockpit/branding/<ID>-<VARIANT_ID>, <ID>-<VERSION_ID>, <ID>,
+ *   then each ID_LIKE entry, then default
+ * using /etc/os-release. Liberalis has ID=liberalis, VARIANT_ID=kde,
+ * VERSION_ID=45, ID_LIKE=fedora, so the order is liberalis-kde, liberalis-45,
+ * liberalis, fedora, default. We ship only branding/liberalis/ (do NOT add a
+ * liberalis-kde/ or liberalis-45/ dir without its own branding.css), so it wins
+ * over Fedora's branding/fedora (Fedora's blue header lives in fedora-45/, which
+ * is never consulted: that name is only built from ID=fedora). The first directory that has a given file serves it;
+ * files missing here (favicon.ico, apple-touch-icon.png) come from
+ * branding/fedora, then branding/default.
+ * ${NAME} / ${VARIANT} below are filled in by cockpit-ws from os-release.
+ *
+ * anaconda-webui 90 compiles src/branding/fedora.scss into index.css for every
+ * distro: the header is a radial-gradient of --brand-default-light ->
+ * --brand-default, and .logo gets an "invert + grayscale" filter. We set the
+ * palette, the logo, and switch the filter off (our header logo is already white).
+ */
+
+#badge {
+    inline-size: 225px;
+    block-size: 68px;
+    background-image: url("logo.png");
+    background-size: contain;
+    background-repeat: no-repeat;
+}
+
+#brand::before {
+    content: "${NAME} <b>${VARIANT}</b>";
+}
+
+.anaconda {
+    /* Liberalis palette: magenta #E0218A on #151515 */
+    --brand-default-light: #e0218a;
+    --brand-default: #a3165f;
+    --brand-default-dark: #151515;
+}
+
+.anaconda .logo {
+    background-image: url("webui-header-logo.png");
+    filter: none;
+    mix-blend-mode: normal;
+}
+
+/* Header: deep magenta fading to near-black, white text (fedora.scss sets --_text: white) */
+.anaconda .pf-v6-c-page__main-group > .pf-v6-c-page__main-section:first-child {
+    background: radial-gradient(circle at 2.5rem, var(--brand-default-light) 32px, var(--brand-default) 30%, var(--brand-default-dark) 100%);
+}
+
+:not(.pf-v6-theme-dark) .anaconda {
+    /* Light theme: buttons/links. #a3165f on white is ~7:1 contrast. */
+    --pf-t--global--color--brand--default: var(--brand-default);
+    --pf-t--global--color--brand--hover: #7d1149;
+}
+
+.pf-v6-theme-dark .anaconda {
+    --pf-t--global--color--brand--default: var(--brand-default-light);
+    --pf-t--global--color--brand--hover: #f04fa3;
+}
+
+/*
+ * Red Hat Bugzilla reporting removed (anaconda-webui 90 hardcodes
+ * bugzilla.redhat.com in src/helpers/bugzilla.js and src/components/Error.jsx;
+ * there is no config option and no os-release key for it).
+ *  - Header menu: the "Report Issue" item (it only opened a Bugzilla form).
+ *  - "Installation failed" dialog: keep the title, the error message and
+ *    "Error details", plus the Quit button. Hide the Bugzilla API-key form, the
+ *    manual Bugzilla link, the "Next" (= report) button and the "connect to the
+ *    network to report" hint. Add a pointer to the logs and the project site.
+ *    The dialog still writes /tmp/journal.log when it opens.
+ * Pure CSS: if a future anaconda-webui renames these ids, the Bugzilla UI just
+ * reappears; nothing breaks.
+ */
+.pf-v6-c-menu__list-item:has(#about-modal-dropdown-item-report),
+#about-modal-dropdown-item-report {
+    display: none !important;
+}
+
+#critical-error-bz-report-modal .pf-v6-c-modal-box__body .pf-v6-c-form > :not(:first-child),
+#critical-error-bz-report-modal .pf-v6-c-modal-box__body .pf-v6-c-helper-text,
+#critical-error-bz-report-modal .pf-v6-c-modal-box__footer .pf-v6-c-button.pf-m-primary {
+    display: none !important;
+}
+
+#critical-error-bz-report-modal .pf-v6-c-modal-box__body::after {
+    display: block;
+    margin-block-start: var(--pf-t--global--spacer--md, 1rem);
+    white-space: pre-line;
+    content: "Installer logs: /tmp/anaconda.log, /tmp/storage.log, /tmp/packaging.log, /tmp/program.log, /tmp/journal.log\A Please report the problem with these logs at https://liberalislinux.org/";
+}

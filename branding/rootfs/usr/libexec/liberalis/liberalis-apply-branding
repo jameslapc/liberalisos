@@ -1,0 +1,150 @@
+#!/bin/sh
+# Replace Fedora branding that ships inside Fedora-owned packages
+# (fedora-logos, kde-settings, kde-settings-plasmalogin, desktop-backgrounds-kde,
+# plasma-lookandfeel-fedora, anaconda-live, breeze-icon-theme-fedora).
+# Idempotent: run from the kickstart %post and on every boot by
+# liberalis-branding.service, so a package update that restores a Fedora file
+# gets re-branded on the next boot. Long-term fix: liberalis-logos RPM.
+set -u
+L=/usr/share/liberalis
+MARK_SVG=/usr/share/icons/hicolor/scalable/apps/liberalis-logo.svg
+changed=0
+
+put() { # put SRC DST : copy only when different
+    [ -f "$1" ] || return 0
+    [ -e "$2" ] || [ -L "$2" ] || return 0
+    if [ -L "$2" ] || ! cmp -s "$1" "$2"; then
+        rm -f "$2"; cp "$1" "$2"; chmod 0644 "$2"; changed=1
+    fi
+}
+
+# ---- KDE ------------------------------------------------------------------------
+# kde-settings' profile (in XDG_CONFIG_DIRS after /etc/xdg) names the Fedora
+# look-and-feel and wallpaper; our /etc/xdg files win, but keep the profile in
+# line for anything that reads it directly.
+P=/usr/share/kde-settings/kde-profile/default/xdg
+[ -f $P/kdeglobals ] && sed -i 's|^LookAndFeelPackage=.*|LookAndFeelPackage=org.liberalis.desktop|' $P/kdeglobals
+[ -f $P/kscreenlockerrc ] && sed -i 's|/usr/share/wallpapers/Fedora/|/usr/share/wallpapers/Liberalis/|g' $P/kscreenlockerrc
+
+# Login screen: plasma-login-manager reads kde-settings-plasmalogin's
+# /usr/lib/plasmalogin/defaults.conf (Fedora wallpaper). Our drop-in in
+# plasmalogin.conf.d says Liberalis too; fix the defaults file as well.
+D=/usr/lib/plasmalogin/defaults.conf
+[ -f $D ] && sed -i 's|/usr/share/wallpapers/Fedora/|/usr/share/wallpapers/Liberalis/|g' $D
+
+# "Default" wallpaper (desktop-backgrounds-kde symlink -> F45). Used by
+# plasma-setup's background, kde-settings' "Fedora" alias (Fedora -> Default)
+# and anything else that asks for the distro default.
+WD=/usr/share/wallpapers/Default
+if [ -d /usr/share/wallpapers/Liberalis ]; then
+    if [ -L $WD ] && [ "$(readlink $WD)" != Liberalis ]; then
+        ln -sfn Liberalis $WD
+    elif [ ! -e $WD ] && [ ! -L $WD ]; then
+        ln -s Liberalis $WD
+    fi
+fi
+
+# Fedora's look-and-feel packages (plasma-lookandfeel-fedora). plasma-setup's
+# "Dark Theme" switch hard-codes org.fedoraproject.fedora(dark).desktop and
+# applies it with plasma-apply-lookandfeel, so the first user on an installed
+# system can end up on them. Re-skin them as Liberalis variants: Liberalis
+# wallpaper, splash, layout, previews and names; the light/dark colours stay.
+O=/usr/share/plasma/look-and-feel/org.liberalis.desktop/contents
+for v in fedora:"Liberalis Light" fedoralight:"Liberalis Light (light panel)" fedoradark:"Liberalis Dark (Breeze panel)"; do
+    id=${v%%:*}; name=${v#*:}
+    F=/usr/share/plasma/look-and-feel/org.fedoraproject.$id.desktop
+    [ -d "$F"/contents ] || continue
+    if [ -f "$F"/contents/defaults ]; then
+        sed -i -e 's|^Image=Fedora$|Image=Liberalis|' \
+               -e 's|^Theme=org.kde.breeze.desktop$|Theme=org.liberalis.desktop|' "$F"/contents/defaults
+        grep -q '^\[kscreenlockerrc\]' "$F"/contents/defaults || cat >> "$F"/contents/defaults <<'EOL'
+
+[kscreenlockerrc][Greeter]
+WallpaperPlugin=org.kde.image
+
+[kscreenlockerrc][Greeter][Wallpaper][org.kde.image][General]
+Image=file:///usr/share/wallpapers/Liberalis/
+PreviewImage=file:///usr/share/wallpapers/Liberalis/
+EOL
+    fi
+    [ -f "$F"/metadata.json ] && sed -i \
+        -e "s|\"Name\": \"Fedora[^\"]*\",|\"Name\": \"$name\",|" \
+        -e 's|"Description": "Fedora[^"]*"|"Description": "Liberalis variant of the default KDE Plasma theme"|' \
+        -e 's|"Website": "https://fedoraproject.org/"|"Website": "https://liberalislinux.org/"|' "$F"/metadata.json
+    put $O/layouts/org.kde.plasma.desktop-layout.js "$F"/contents/layouts/org.kde.plasma.desktop-layout.js
+    for i in preview.png fullscreenpreview.jpg lockscreen.png splash.png; do
+        put $O/previews/$i "$F"/contents/previews/$i
+    done
+    put $O/splash/Splash.qml "$F"/contents/splash/Splash.qml
+    if [ -d "$F"/contents/splash/images ] && ! cmp -s $O/splash/images/lockup.png "$F"/contents/splash/images/lockup.png; then
+        cp $O/splash/images/lockup.png "$F"/contents/splash/images/lockup.png
+        chmod 0644 "$F"/contents/splash/images/lockup.png
+    fi
+done
+
+# About this System logo (fedora-logos) and kcm-about-distrorc (kde-settings)
+put /usr/share/pixmaps/liberalis-logo-white.png /usr/share/pixmaps/system-logo-white.png
+cat > /etc/xdg/kcm-about-distrorc <<'EOR'
+[General]
+LogoPath=/usr/share/icons/hicolor/256x256/apps/liberalis-logo.png
+Website=https://liberalislinux.org/
+Variant=KDE Plasma
+EOR
+
+# fedora-logos' hicolor "start-here" and "fedora-logo-icon" are the Fedora
+# logo. Breeze has no plain "start-here", so any launcher or app asking for it
+# falls back to hicolor and would show Fedora. Same size, Liberalis mark.
+for f in /usr/share/icons/hicolor/*/places/start-here.* /usr/share/icons/hicolor/*/apps/start-here.* \
+         /usr/share/icons/hicolor/*/apps/fedora-logo-icon.*; do
+    [ -e "$f" ] || continue
+    case "$f" in
+        *.svg) put "$MARK_SVG" "$f" ;;
+        *) sz=${f#/usr/share/icons/hicolor/}; sz=${sz%%/*}
+           put "/usr/share/icons/hicolor/$sz/apps/liberalis-logo.png" "$f" ;;
+    esac
+done
+
+# "Install to Hard Drive" (live image only)
+for f in /usr/share/applications/liveinst.desktop /etc/skel/Desktop/liveinst.desktop; do
+    [ -f "$f" ] && sed -i 's|^Icon=.*|Icon=liberalis-logo|' "$f"
+done
+for f in /usr/share/icons/*/apps/*/org.fedoraproject.AnacondaInstaller.svg \
+         /usr/share/icons/hicolor/scalable/apps/org.fedoraproject.AnacondaInstaller.svg; do
+    put "$MARK_SVG" "$f"
+done
+
+# Plymouth: bgrt/spinner show spinner/watermark.png (fedora-logos)
+W=/usr/share/plymouth/themes/spinner/watermark.png
+if [ -e "$W" ] && ! cmp -s $L/plymouth/watermark.png "$W"; then
+    rm -f "$W"; cp $L/plymouth/watermark.png "$W"; chmod 0644 "$W"
+    # initramfs carries the splash; rebuild only on a booted system, not in %post
+    [ "${1:-}" = "--boot" ] && command -v dracut >/dev/null && dracut -f --regenerate-all >/dev/null 2>&1 || true
+fi
+
+# KDE Welcome Center: on the live ISO it is the "Install to Hard Drive" screen,
+# so leave it alone there. On an installed system, Liberalis Welcome is the one
+# first-login window; mark the current Plasma release as seen so KDE's Welcome
+# Center does not open next to it. It still opens after a future Plasma
+# upgrade (its "what's new" page) and from the application menu.
+# Only at boot (not in the image %post, which is also the live image), once.
+if [ "${1:-}" = "--boot" ] && ! grep -qw rd.live.image /proc/cmdline \
+   && [ ! -e /etc/xdg/plasma-welcomerc ]; then
+    pv=$(rpm -q --qf '%{VERSION}' plasma-welcome 2>/dev/null)
+    case "$pv" in
+        [0-9]*) printf '[General]\nLastSeenVersion=%s\n' "$pv" > /etc/xdg/plasma-welcomerc
+                chmod 0644 /etc/xdg/plasma-welcomerc ;;
+    esac
+fi
+
+# CPU undervolt menu entry: only on CPUs in the supported generation table,
+# or while an undervolt is configured (so Reset to stock stays reachable).
+# Only at boot: in the image %post the CPU is the build host's.
+if [ "${1:-}" = "--boot" ] && [ -x /usr/bin/liberalis-undervolt ]; then
+    /usr/bin/liberalis-undervolt menu-sync >/dev/null 2>&1 || true
+fi
+
+if [ $changed = 1 ]; then
+    gtk-update-icon-cache -f /usr/share/icons/hicolor >/dev/null 2>&1 || true
+    for t in breeze breeze-dark; do gtk-update-icon-cache -f /usr/share/icons/$t >/dev/null 2>&1 || true; done
+fi
+exit 0

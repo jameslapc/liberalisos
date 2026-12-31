@@ -1,0 +1,143 @@
+diff -ruN 99-generic/live/config_files/x86/grub2-bios.cfg 99-liberalis/live/config_files/x86/grub2-bios.cfg
+--- 99-generic/live/config_files/x86/grub2-bios.cfg	2026-11-14 21:51:58.437757264 -0600
++++ 99-liberalis/live/config_files/x86/grub2-bios.cfg	2026-11-14 21:56:21.073266760 -0600
+@@ -16,24 +16,48 @@
+ 
+ search --no-floppy --set=root -l '@ISOLABEL@'
+ 
++### BEGIN Liberalis theme ###
++# Graphical menu with the Liberalis GRUB theme. x86.tmpl copies the theme and
++# its .pf2 fonts to /boot/grub2/themes/liberalis on the ISO (the same files the
++# installed system uses). $root is the ISO here (set by the search above), on
++# both BIOS and UEFI. If any step fails GRUB keeps the plain text menu.
++set liberalis_theme=/boot/grub2/themes/liberalis
++if [ -f ${liberalis_theme}/theme.txt ]; then
++  insmod gfxterm
++  insmod gfxmenu
++  insmod png
++  insmod font
++  if [ -f ${liberalis_theme}/dejavu_sans_12.pf2 ]; then loadfont ${liberalis_theme}/dejavu_sans_12.pf2; fi
++  if [ -f ${liberalis_theme}/dejavu_sans_16.pf2 ]; then loadfont ${liberalis_theme}/dejavu_sans_16.pf2; fi
++  if [ -f ${liberalis_theme}/dejavu_sans_bold_16.pf2 ]; then loadfont ${liberalis_theme}/dejavu_sans_bold_16.pf2; fi
++  if [ -f ${liberalis_theme}/dejavu_sans_mono_14.pf2 ]; then loadfont ${liberalis_theme}/dejavu_sans_mono_14.pf2; fi
++  if [ -f /boot/grub2/fonts/unicode.pf2 ]; then loadfont /boot/grub2/fonts/unicode.pf2; fi
++  set gfxmode=auto
++  if terminal_output gfxterm; then
++    set theme=${liberalis_theme}/theme.txt
++    export theme
++  fi
++fi
++### END Liberalis theme ###
++
+ ### BEGIN /etc/grub.d/10_linux ###
+-menuentry 'Start @PRODUCT@ @VERSION@' --class fedora --class gnu-linux --class gnu --class os {
++menuentry 'Start @PRODUCT@ @VERSION@' --class liberalis --class gnu-linux --class gnu --class os {
+ 	linux @KERNELPATH@ @ROOT@ @EXTRA@ rd.live.image quiet rhgb
+ 	initrd @INITRDPATH@
+ }
+-menuentry 'Test this media & start @PRODUCT@ @VERSION@' --class fedora --class gnu-linux --class gnu --class os {
++menuentry 'Test this media & start @PRODUCT@ @VERSION@' --class liberalis --class gnu-linux --class gnu --class os {
+ 	linux @KERNELPATH@ @ROOT@ @EXTRA@ rd.live.image rd.live.check quiet
+ 	initrd @INITRDPATH@
+ }
+ submenu 'Troubleshooting -->' {
+-	menuentry 'Start @PRODUCT@ @VERSION@ in basic graphics mode' --class fedora --class gnu-linux --class gnu --class os {
++	menuentry 'Start @PRODUCT@ @VERSION@ in basic graphics mode' --class liberalis --class gnu-linux --class gnu --class os {
+ 		linux @KERNELPATH@ @ROOT@ @EXTRA@ rd.live.image nomodeset vga=791 quiet rhgb
+ 		initrd @INITRDPATH@
+ 	}
+-	menuentry 'Boot first drive' --class fedora --class gnu-linux --class gnu --class os {
++	menuentry 'Boot first drive' --class liberalis --class gnu-linux --class gnu --class os {
+ 		chainloader (hd0)+1
+ 	}
+-	menuentry 'Boot second drive' --class fedora --class gnu-linux --class gnu --class os {
++	menuentry 'Boot second drive' --class liberalis --class gnu-linux --class gnu --class os {
+ 		chainloader (hd1)+1
+ 	}
+ }
+diff -ruN 99-generic/live/config_files/x86/grub2-efi.cfg 99-liberalis/live/config_files/x86/grub2-efi.cfg
+--- 99-generic/live/config_files/x86/grub2-efi.cfg	2026-11-14 21:51:58.437757264 -0600
++++ 99-liberalis/live/config_files/x86/grub2-efi.cfg	2026-11-14 21:56:21.073266760 -0600
+@@ -19,17 +19,41 @@
+ 
+ search --no-floppy --set=root -l '@ISOLABEL@'
+ 
++### BEGIN Liberalis theme ###
++# Graphical menu with the Liberalis GRUB theme. x86.tmpl copies the theme and
++# its .pf2 fonts to /boot/grub2/themes/liberalis on the ISO (the same files the
++# installed system uses). $root is the ISO here (set by the search above), on
++# both BIOS and UEFI. If any step fails GRUB keeps the plain text menu.
++set liberalis_theme=/boot/grub2/themes/liberalis
++if [ -f ${liberalis_theme}/theme.txt ]; then
++  insmod gfxterm
++  insmod gfxmenu
++  insmod png
++  insmod font
++  if [ -f ${liberalis_theme}/dejavu_sans_12.pf2 ]; then loadfont ${liberalis_theme}/dejavu_sans_12.pf2; fi
++  if [ -f ${liberalis_theme}/dejavu_sans_16.pf2 ]; then loadfont ${liberalis_theme}/dejavu_sans_16.pf2; fi
++  if [ -f ${liberalis_theme}/dejavu_sans_bold_16.pf2 ]; then loadfont ${liberalis_theme}/dejavu_sans_bold_16.pf2; fi
++  if [ -f ${liberalis_theme}/dejavu_sans_mono_14.pf2 ]; then loadfont ${liberalis_theme}/dejavu_sans_mono_14.pf2; fi
++  if [ -f /boot/grub2/fonts/unicode.pf2 ]; then loadfont /boot/grub2/fonts/unicode.pf2; fi
++  set gfxmode=auto
++  if terminal_output gfxterm; then
++    set theme=${liberalis_theme}/theme.txt
++    export theme
++  fi
++fi
++### END Liberalis theme ###
++
+ ### BEGIN /etc/grub.d/10_linux ###
+-menuentry 'Start @PRODUCT@ @VERSION@' --class fedora --class gnu-linux --class gnu --class os {
++menuentry 'Start @PRODUCT@ @VERSION@' --class liberalis --class gnu-linux --class gnu --class os {
+ 	linux @KERNELPATH@ @ROOT@ @EXTRA@ rd.live.image quiet rhgb
+ 	initrd @INITRDPATH@
+ }
+-menuentry 'Test this media & start @PRODUCT@ @VERSION@' --class fedora --class gnu-linux --class gnu --class os {
++menuentry 'Test this media & start @PRODUCT@ @VERSION@' --class liberalis --class gnu-linux --class gnu --class os {
+ 	linux @KERNELPATH@ @ROOT@ @EXTRA@ rd.live.image rd.live.check quiet
+ 	initrd @INITRDPATH@
+ }
+ submenu 'Troubleshooting -->' {
+-	menuentry 'Start @PRODUCT@ @VERSION@ in basic graphics mode' --class fedora --class gnu-linux --class gnu --class os {
++	menuentry 'Start @PRODUCT@ @VERSION@ in basic graphics mode' --class liberalis --class gnu-linux --class gnu --class os {
+ 		linux @KERNELPATH@ @ROOT@ @EXTRA@ rd.live.image nomodeset quiet rhgb
+ 		initrd @INITRDPATH@
+ 	}
+diff -ruN 99-generic/live/x86.tmpl 99-liberalis/live/x86.tmpl
+--- 99-generic/live/x86.tmpl	2026-11-14 21:51:58.437757264 -0600
++++ 99-liberalis/live/x86.tmpl	2026-11-14 22:13:35.935630674 -0600
+@@ -17,6 +17,9 @@
+ from os.path import basename
+ from pylorax.sysutils import joinpaths
+ 
++## Liberalis: GRUB theme staged in the image by the kickstart %post
++LIBERALIS_THEME = "boot/grub2/themes/liberalis"
++
+ # Test the runtime_img, if it is > 4GiB we need to set -iso-level to 3
+ if os.stat(joinpaths(inroot, runtime_img)).st_size >= 4*1024**3:
+     isoargs = "-iso-level 3"
+@@ -56,6 +59,24 @@
+ replace @ROOT@ 'root=live:CDLABEL=${isolabel|udev}' ${GRUB2DIR}/grub.cfg
+ replace @EXTRA@ '${extra_boot_args}' ${GRUB2DIR}/grub.cfg
+ 
++## Liberalis: GRUB theme + fonts for the boot menu (BIOS and UEFI both read them
++## from /boot/grub2 on the ISO; see grub2-*.cfg). The live root's
++## /boot/grub2/themes/liberalis is staged by the kickstart %post
++## (liberalis-apply-grub-theme --no-mkconfig, which also builds the .pf2 fonts).
++## Skipped silently if it is missing: the menu then stays plain text.
++mkdir ${GRUB2DIR}/fonts
++%if exists("usr/share/grub/unicode.pf2"):
++install usr/share/grub/unicode.pf2 ${GRUB2DIR}/fonts/
++%elif exists("boot/grub2/fonts/unicode.pf2"):
++install boot/grub2/fonts/unicode.pf2 ${GRUB2DIR}/fonts/
++%endif
++%if exists(LIBERALIS_THEME + "/theme.txt"):
++mkdir ${GRUB2DIR}/themes/liberalis
++%for f in glob(LIBERALIS_THEME + "/*"):
++install ${f} ${GRUB2DIR}/themes/liberalis/
++%endfor
++%endif
++
+ 
+ ## WHeeeeeeee, EFI.
+ <% efiargs=""; efigraft=""; efiarch32=None; efiarch64=None %>

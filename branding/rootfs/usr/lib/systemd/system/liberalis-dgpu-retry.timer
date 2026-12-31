@@ -1,0 +1,13 @@
+[Unit]
+Description=Liberalis dGPU battery cutoff: retry while the GPU is busy
+Documentation=file:///usr/share/doc/liberalis-release/RELEASE-NOTES.md
+# Started (re-armed) by liberalis-dgpu-cutoff when the GPU is in use on
+# battery; stopped when the cutoff succeeds or the charger is plugged in.
+# Skip on a VM or any machine without the ASUS dGPU firmware switch
+# (no errors, no failed units). The files stay installed.
+ConditionPathExists=/sys/class/firmware-attributes/asus-armoury/attributes/dgpu_disable
+
+[Timer]
+OnActiveSec=3min
+AccuracySec=30s
+Unit=liberalis-dgpu-retry.service

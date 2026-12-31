@@ -1,0 +1,13 @@
+enable liberalis-os-release.service
+enable liberalis-os-release.path
+enable liberalis-grub-theme.service
+enable liberalis-branding.service
+# V1.2 battery update
+enable liberalis-power-source.service
+disable stratisd.service
+# V1.2.1 dGPU battery cutoff (does nothing until switched on)
+enable liberalis-dgpu-cutoff.service
+enable liberalis-dgpu-pre-shutdown.service
+# V1.2.3: dGPU cutoff after the desktop has settled (no-op if the cutoff is off)
+enable liberalis-dgpu-after-graphical.timer
+enable liberalis-dgpu-session-reached.path

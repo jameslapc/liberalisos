@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>LiberalisOS</vendor>
+  <vendor_url>https://liberalislinux.org</vendor_url>
+  <icon_name>liberalis-power</icon_name>
+  <action id="org.liberalis.power.manage">
+    <description>Change Liberalis power and GPU settings</description>
+    <description xml:lang="en">Change Liberalis power and GPU settings</description>
+    <message>Authentication is required to change power and GPU settings.</message>
+    <message xml:lang="en">Authentication is required to change power and GPU settings.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/liberalis/liberalis-power-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.allow_gui">true</annotate>
+  </action>
+</policyconfig>

@@ -1,0 +1,12 @@
+{
+  "KPlugin": {
+    "Id": "Liberalis-Minimal",
+    "Name": "Liberalis Minimal",
+    "Authors": [
+      {
+        "Name": "LiberalisOS project"
+      }
+    ],
+    "License": "GPL-3.0-or-later"
+  }
+}

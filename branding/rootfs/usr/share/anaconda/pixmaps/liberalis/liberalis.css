@@ -1,0 +1,42 @@
+/* Anaconda GTK style overrides for LiberalisOS.
+ * Honored ONLY by the GTK installer UI (custom_stylesheet in the profile).
+ * The Web UI (default for the KDE and Workstation live images) ignores this file.
+ * Brand: magenta #E0218A on #151515. Accents (#7B2FF7 purple, #00C2E0 cyan) unused here.
+ */
+@define-color liberalis_magenta #E0218A;
+@define-color liberalis_bg #151515;
+@define-color anaconda_bg_color #151515;
+
+.logo-sidebar {
+    background-image: url('/usr/share/anaconda/pixmaps/liberalis/sidebar-bg.png');
+    background-color: @liberalis_bg;
+    background-repeat: no-repeat;
+}
+
+.logo {
+    background-image: url('/usr/share/anaconda/pixmaps/liberalis/sidebar-logo.png');
+    background-position: 50% 20px;
+    background-repeat: no-repeat;
+    background-color: transparent;
+}
+
+.product-logo {
+    background-image: none;
+    background-color: transparent;
+}
+
+AnacondaSpokeWindow #nav-box {
+    background-color: @liberalis_bg;
+    background-image: url('/usr/share/anaconda/pixmaps/liberalis/topbar-bg.png');
+    background-repeat: no-repeat;
+    color: white;
+}
+
+/* Accent the primary action buttons */
+button.suggested-action,
+button.suggested-action:hover {
+    background-image: none;
+    background-color: @liberalis_magenta;
+    border-color: shade(@liberalis_magenta, 0.8);
+    color: white;
+}

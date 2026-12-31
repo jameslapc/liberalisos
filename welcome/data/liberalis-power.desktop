@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Liberalis Power
+GenericName=Power and GPU settings
+Comment=Battery, GPU and performance settings for LiberalisOS
+Exec=/usr/bin/liberalis-power-gui
+Icon=liberalis-power
+Terminal=false
+Categories=Settings;HardwareSettings;Qt;
+Keywords=Liberalis;power;battery;GPU;NVIDIA;Radeon;TDP;undervolt;performance;
+StartupNotify=true

@@ -1,0 +1,154 @@
+#!/bin/bash
+# liberalis-power-source: Liberalis V1.2.5 battery/AC switch for the TuneD +
+# asusd hybrid. Run as root by liberalis-power-source.service, which starts
+# at boot, when the charger is plugged or unplugged (udev rule
+# 90-liberalis-power-source.rules) and after resume (system-sleep hook).
+#
+# Who does what (the two never write the same setting):
+#   asusd (asusctl): ACPI platform_profile (Quiet on battery, Performance on
+#     AC), CPU EPP, fan curves, battery PPT/TDP limits, Fn+F5, keyboard.
+#   TuneD: device power saving only, through the liberalis-battery and
+#     liberalis-ac profiles (/usr/lib/tuned/profiles). They contain no [cpu],
+#     [acpi], [bootloader] or [audio] section.
+#   this script: picks the TuneD profile for the power source and turns CPU
+#     boost off on battery / on again on AC (asusd never touches boost).
+#
+# Does nothing unless asusctl manages power profiles
+# (/etc/liberalis/power-manager = asusctl); with tuned-ppd in charge, TuneD
+# switches its own profiles and this script only undoes a boost cap it set.
+#
+#   liberalis-power-source            apply for the current power source
+#   liberalis-power-source --dry-run  print what it would do
+set -uo pipefail
+export LC_ALL=C
+LIB=${LIBERALIS_POWER_LIB:-/usr/libexec/liberalis/liberalis-power-lib.sh}
+# shellcheck source-path=SCRIPTDIR source=liberalis-power-lib.sh
+. "$LIB"
+
+DRY=0
+[ "${1:-}" = "--dry-run" ] && DRY=1
+RUN_DIR=${LIBERALIS_POWER_RUN:-/run/liberalis-power}
+TUNED_ADM=${LIBERALIS_TUNED_ADM:-tuned-adm}
+DGPU=${LIBERALIS_DGPU_TOOL:-/usr/libexec/liberalis/liberalis-dgpu-cutoff}
+TDP=${LIBERALIS_ASUSD_TDP:-/usr/libexec/liberalis/liberalis-asusd-tdp}
+
+stdout_is_journal() {  # 0 when our stdout is the systemd journal stream (JOURNAL_STREAM=dev:ino)
+    local me=$BASHPID cur
+    [ -n "${JOURNAL_STREAM:-}" ] || return 1
+    cur=$(stat -L -c '%d:%i' "/proc/$me/fd/1" 2>/dev/null) || return 1
+    [ "$cur" = "$JOURNAL_STREAM" ]
+}
+log() {  # V1.2.5: one journal line per message (tag liberalis-power), not two
+    if [ "$DRY" -eq 0 ] && command -v logger >/dev/null 2>&1 && [ -z "${LIBERALIS_POWER_SYSFS:-}" ]; then
+        logger -t liberalis-power -- "$*" 2>/dev/null || true
+        stdout_is_journal && return 0
+    fi
+    printf '%s\n' "$*"
+}
+
+set_boost() {  # 0|1
+    local want=$1 f changed=0
+    while IFS= read -r f; do
+        [ -n "$f" ] || continue
+        [ "$(cat "$f" 2>/dev/null)" = "$want" ] && continue
+        changed=1
+        if [ "$DRY" -eq 1 ]; then
+            log "would write $want to $f"
+        elif ! printf '%s\n' "$want" >"$f" 2>/dev/null; then
+            log "could not write $want to $f"
+        fi
+    done < <(lp_boost_files)
+    [ "$changed" -eq 1 ] && log "CPU boost: $([ "$want" = 0 ] && echo off || echo on)"
+    return 0
+}
+
+remember_cap() {  # set|clear
+    [ "$DRY" -eq 1 ] && return 0
+    if [ "$1" = set ]; then
+        mkdir -p "$RUN_DIR" 2>/dev/null && : >"$RUN_DIR/boost-capped" 2>/dev/null
+    else
+        rm -f "$RUN_DIR/boost-capped" 2>/dev/null
+    fi
+    return 0
+}
+
+tuned_running() {
+    if [ -n "${LIBERALIS_TUNED_ADM:-}" ]; then return 0; fi   # tests
+    command -v "$TUNED_ADM" >/dev/null 2>&1 || return 1
+    systemctl is-active -q tuned.service 2>/dev/null
+}
+
+# V1.2.1: opt-in dGPU battery cutoff (any power manager; it does nothing
+# unless switched on, or unless it has to bring the GPU back).
+dgpu_step() {
+    [ -x "$DGPU" ] || return 0
+    if [ "$DRY" -eq 1 ]; then
+        log "would run: $DGPU apply ($("$DGPU" status 2>/dev/null | tr '\n' ' '))"
+    else
+        "$DGPU" apply || true
+    fi
+}
+
+# After a cutoff, login or plug/unplug, asusd may leave live PPT at the AC
+# defaults (35/35/65) even when Quiet is stored as 18/25/35. Re-set the
+# battery profile (`asusctl profile set Quiet`, no -P) so the tunings apply.
+tdp_reapply() {
+    [ "$SRC" = battery ] || return 0
+    [ -x "$TDP" ] || return 0
+    if [ "$DRY" -eq 1 ]; then
+        log "would run: $TDP reapply"
+        return 0
+    fi
+    log "on battery: re-apply the asusd profile so live PPT limits take effect"
+    "$TDP" reapply || true
+}
+
+SRC=$(lp_source)
+MANAGER=$(lp_power_manager)
+
+if [ "$MANAGER" != asusctl ]; then
+    # tuned-ppd (or anything else) owns power: only undo our own boost cap.
+    if [ -e "$RUN_DIR/boost-capped" ]; then
+        set_boost 1
+        remember_cap clear
+    fi
+    log "power manager is '$MANAGER', not asusctl: TuneD switches its own profiles; nothing to do"
+    dgpu_step
+    exit 0
+fi
+
+if [ "$SRC" = battery ]; then
+    PROFILE=$(lp_conf_get BATTERY_TUNED_PROFILE liberalis-battery)
+else
+    PROFILE=$(lp_conf_get AC_TUNED_PROFILE liberalis-ac)
+fi
+CAP=$(lp_conf_get BATTERY_BOOST_CAP 1)
+
+# 1. TuneD device profile
+if tuned_running; then
+    current=$("$TUNED_ADM" active 2>/dev/null | sed -n 's/^Current active profile: //p')
+    if [ "$current" = "$PROFILE" ]; then
+        log "on $SRC: TuneD profile $PROFILE already active"
+    elif [ "$DRY" -eq 1 ]; then
+        log "on $SRC: would run $TUNED_ADM profile $PROFILE (now: ${current:-none})"
+    elif "$TUNED_ADM" profile "$PROFILE"; then
+        log "on $SRC: TuneD profile $PROFILE (was ${current:-none})"
+    else
+        log "on $SRC: tuned-adm profile $PROFILE failed"
+    fi
+else
+    log "on $SRC: tuned.service is not running, skipping the TuneD profile (sudo systemctl enable --now tuned)"
+fi
+
+# 2. CPU boost (asusd keeps EPP and platform_profile)
+if [ "$SRC" = battery ] && [ "$CAP" = 1 ]; then
+    set_boost 0
+    remember_cap set
+elif [ -e "$RUN_DIR/boost-capped" ]; then
+    # Only undo our own cap, so a boost setting made by hand on AC stays.
+    set_boost 1
+    remember_cap clear
+fi
+dgpu_step
+tdp_reapply
+exit 0

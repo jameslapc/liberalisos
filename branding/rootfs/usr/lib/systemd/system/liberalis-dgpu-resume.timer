@@ -1,0 +1,14 @@
+[Unit]
+Description=Liberalis dGPU battery cutoff: cut ~20s after resume
+Documentation=file:///usr/share/doc/liberalis-release/RELEASE-NOTES.md
+# V1.2.5: started (restarted) by liberalis-dgpu-cutoff when a battery cut is
+# due right after resume. asusd re-applies settings and the firmware sends
+# GPU events then; cutting at that moment stalled each firmware write ~16 s.
+# Not enabled at boot; it only runs when started. Same service as the retry.
+# Skip on a VM or any machine without the ASUS dGPU firmware switch.
+ConditionPathExists=/sys/class/firmware-attributes/asus-armoury/attributes/dgpu_disable
+
+[Timer]
+OnActiveSec=20s
+AccuracySec=1s
+Unit=liberalis-dgpu-retry.service

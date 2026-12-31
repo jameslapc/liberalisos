@@ -1,0 +1,22 @@
+#!/bin/sh
+# Install Liberalis identity files as real files in /etc.
+#
+# fedora-release-common owns /etc/os-release and /etc/system-release as plain
+# (non-%config) symlinks into /usr/lib. systemd and most tools read
+# /etc/os-release first, so replacing the symlink with a file is enough to
+# rebrand -- but an update of fedora-release-common puts the symlinks back.
+# liberalis-os-release.path / .service call this script again when that happens.
+# Fedora's own /usr/lib/os-release and /etc/fedora-release are left untouched.
+set -eu
+for name in os-release system-release; do
+    src=/usr/share/liberalis/$name
+    dst=/etc/$name
+    [ -f "$src" ] || continue
+    if [ -L "$dst" ] || ! cmp -s "$src" "$dst" 2>/dev/null; then
+        tmp=$(mktemp "/etc/.$name.XXXXXX")
+        cp "$src" "$tmp"
+        chmod 0644 "$tmp"
+        mv -f "$tmp" "$dst"
+        command -v restorecon >/dev/null 2>&1 && restorecon "$dst" 2>/dev/null || true
+    fi
+done

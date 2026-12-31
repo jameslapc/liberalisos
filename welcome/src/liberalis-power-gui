@@ -1,0 +1,1158 @@
+#!/usr/bin/python3
+"""liberalis-power-gui: the Liberalis Power app (V1.2.4).
+
+Battery, GPU and performance settings for LiberalisOS in one window:
+Status (live), GPU, Battery and CPU. It uses the same toolkit and look as
+Liberalis Welcome (liberalis_ui) and is built as one PowerPanel widget so it
+can later become the Performance section of Liberalis Center.
+
+Reading never needs root. Changes that need root go through
+`pkexec /usr/libexec/liberalis/liberalis-power-helper ACTION` (polkit action
+org.liberalis.power.manage), which only runs fixed liberalis-power commands.
+Per-user settings (60 Hz on battery, Baloo pause) run `liberalis-power` as you.
+
+Test hooks: LIBERALIS_POWER_SYSFS, LIBERALIS_POWER_ETC, LIBERALIS_POWER_SHARE,
+LIBERALIS_POWER_GUI_LIBEXEC, LIBERALIS_POWER_GUI_CLI, LIBERALIS_POWER_GUI_PKEXEC,
+LIBERALIS_POWER_GUI_HELPER, LIBERALIS_POWER_GUI_UNDERVOLT_CLI,
+LIBERALIS_POWER_GUI_SESSION_CONF, LIBERALIS_POWER_GUI_WELCOME.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+_HERE = Path(__file__).resolve().parent
+for _cand in (
+    Path("/usr/share/liberalis-welcome"),
+    _HERE,
+):
+    if (_cand / "liberalis_ui.py").is_file() and (_cand / "catalog.py").is_file():
+        sys.path.insert(0, str(_cand))
+        break
+
+from catalog import BUILD_LABEL, DESKTOP_RADEON, DGPU_CUTOFF  # noqa: E402
+from liberalis_ui import (  # noqa: E402
+    BG,
+    BORDER,
+    DANGER,
+    FG,
+    MAGENTA,
+    MUTED,
+    WARN,
+    apply_theme,
+    load_logo,
+    muted,
+    title,
+    wrapped,
+)
+
+from PySide6.QtCore import QProcess, Qt, QTimer  # noqa: E402
+from PySide6.QtGui import QIcon, QPixmap  # noqa: E402
+from PySide6.QtWidgets import (  # noqa: E402
+    QApplication,
+    QCheckBox,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QLabel,
+    QListWidget,
+    QListWidgetItem,
+    QMainWindow,
+    QMessageBox,
+    QPushButton,
+    QScrollArea,
+    QStackedWidget,
+    QTextEdit,
+    QVBoxLayout,
+    QWidget,
+)
+
+REFRESH_MS = 3000          # live status tiles (battery draw, profiles)
+SLOW_EVERY = 3             # tool-based status (TDP, desktop GPU) every ~9 s
+CARDWIRE_MS = 30000        # Cardwire / dGPU cutoff status (hits cardwired over D-Bus)
+SECTIONS = ("status", "gpu", "battery", "cpu")
+SECTION_NAMES = {"status": "Status", "gpu": "GPU", "battery": "Battery", "cpu": "CPU"}
+TDP_TARGETS = "PL1 18 W, PL2 25 W, PL3 35 W"
+ACTION_LABELS = {
+    "dgpu-cutoff-on": "NVIDIA GPU off on battery: turning on",
+    "dgpu-cutoff-off": "NVIDIA GPU off on battery: turning off",
+    "dgpu-restore": "Restore GPU",
+    "tdp-on": "Battery power limit: turning on",
+    "tdp-off": "Battery power limit: turning off",
+    "desktop-radeon-on": "Desktop on Radeon only: turning on",
+    "desktop-radeon-off": "Desktop on Radeon only: turning off",
+}
+
+
+# ---------------------------------------------------------------------------
+# Reading the state (no root)
+# ---------------------------------------------------------------------------
+
+def sysfs() -> Path:
+    return Path(os.environ.get("LIBERALIS_POWER_SYSFS", "/sys"))
+
+
+def etc() -> Path:
+    return Path(os.environ.get("LIBERALIS_POWER_ETC", "/etc"))
+
+
+def share() -> Path:
+    return Path(os.environ.get("LIBERALIS_POWER_SHARE", "/usr/share"))
+
+
+def libexec() -> Path:
+    return Path(os.environ.get("LIBERALIS_POWER_GUI_LIBEXEC", "/usr/libexec/liberalis"))
+
+
+def cli() -> str:
+    return os.environ.get("LIBERALIS_POWER_GUI_CLI", "liberalis-power")
+
+
+def session_conf() -> Path:
+    env = os.environ.get("LIBERALIS_POWER_GUI_SESSION_CONF")
+    if env:
+        return Path(env)
+    base = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    return Path(base) / "liberalis" / "power-session.conf"
+
+
+def read(path: Path, default: str = "") -> str:
+    try:
+        return path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return default
+
+
+def conf_get(key: str, default: str, *files: Path) -> str:
+    """Last KEY=value wins (same rule as liberalis-power-lib.sh)."""
+    val = default
+    for f in files:
+        try:
+            lines = f.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            if line.startswith(key + "="):
+                v = line.split("=", 1)[1].split("#", 1)[0]
+                val = "".join(ch for ch in v if ch.isalnum() or ch in "_.,-")
+    return val
+
+
+def run_kv(cmd: list[str], timeout: int = 5) -> dict[str, str]:
+    """Run a status command that prints key=value lines."""
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout).stdout
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    res: dict[str, str] = {}
+    for line in out.splitlines():
+        k, sep, v = line.partition("=")
+        if sep:
+            res[k.strip()] = v.strip()
+    return res
+
+
+def run_text(cmd: list[str], timeout: int = 5) -> tuple[int, str]:
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return p.returncode, p.stdout + p.stderr
+    except (OSError, subprocess.SubprocessError) as e:
+        return 127, str(e)
+
+
+def power_source() -> tuple[str, str]:
+    """('ac'|'battery', battery percentage or '')."""
+    have_bat = False
+    online = False
+    pct = ""
+    for d in sorted((sysfs() / "class/power_supply").glob("*")):
+        typ = read(d / "type")
+        if typ in ("Mains", "USB", "USB_C", "USB_PD", "USB_PD_DRP"):
+            if read(d / "online") == "1":
+                online = True
+        elif typ == "Battery" and read(d / "scope") != "Device":
+            have_bat = True
+            pct = pct or read(d / "capacity")
+    if online or not have_bat:
+        return "ac", pct
+    return "battery", pct
+
+
+def energy_rate() -> float | None:
+    """Battery draw in W (power_now, or current_now x voltage_now)."""
+    for d in sorted((sysfs() / "class/power_supply").glob("*")):
+        if read(d / "type") != "Battery" or read(d / "scope") == "Device":
+            continue
+        try:
+            p = read(d / "power_now")
+            if p:
+                return abs(int(p)) / 1e6
+            c, v = read(d / "current_now"), read(d / "voltage_now")
+            if c and v:
+                return abs(int(c)) * int(v) / 1e12
+        except ValueError:
+            continue
+    return None
+
+
+ASUS_PROFILE = {"quiet": "Quiet", "low-power": "Quiet", "balanced": "Balanced", "performance": "Performance"}
+
+
+def platform_profile() -> str:
+    v = read(sysfs() / "firmware/acpi/platform_profile")
+    return ASUS_PROFILE.get(v, v or "n/a")
+
+
+def boost_state() -> str:
+    v = read(sysfs() / "devices/system/cpu/cpufreq/boost")
+    if not v:
+        for f in sorted((sysfs() / "devices/system/cpu/cpufreq").glob("policy*/boost")):
+            v = read(f)
+            break
+    return {"1": "on", "0": "off (capped)"}.get(v, "n/a")
+
+
+def tdp_live() -> str:
+    d = sysfs() / "class/firmware-attributes/asus-armoury/attributes"
+    parts = []
+    for name, label in (("ppt_pl1_spl", "PL1"), ("ppt_pl2_sppt", "PL2"), ("ppt_pl3_fppt", "PL3")):
+        v = read(d / name / "current_value")
+        if v:
+            parts.append(f"{label} {v} W")
+    return ", ".join(parts) if parts else "n/a (no ASUS power limits on this laptop)"
+
+
+def tuned_profile() -> str:
+    return read(etc() / "tuned/active_profile") or "unknown"
+
+
+def power_manager() -> str:
+    v = read(etc() / "liberalis/power-manager").splitlines()
+    return v[0].strip() if v else "tuned-ppd"
+
+
+def manager_label(key: str) -> str:
+    return {"asusctl": "ASUS hybrid (asusctl + TuneD)", "tuned-ppd": "TuneD only (tuned-ppd)"}.get(key, key)
+
+
+def boost_cap_conf() -> str:
+    return conf_get("BATTERY_BOOST_CAP", "1", share() / "liberalis/power.conf", etc() / "liberalis/power.conf")
+
+
+def session_value(key: str, default: str) -> str:
+    return conf_get(key, default, session_conf())
+
+
+def dgpu_status() -> dict[str, str]:
+    tool = libexec() / "liberalis-dgpu-cutoff"
+    return run_kv([str(tool), "status"]) if os.access(tool, os.X_OK) else {}
+
+
+def desktop_status() -> dict[str, str]:
+    tool = libexec() / "liberalis-desktop-gpu"
+    return run_kv([str(tool), "status"]) if os.access(tool, os.X_OK) else {}
+
+
+def tdp_status() -> dict[str, str]:
+    """{'state': on|off|unavailable, 'detail': text}"""
+    tool = libexec() / "liberalis-asusd-tdp"
+    if not os.access(tool, os.X_OK):
+        return {"state": "unavailable", "detail": "liberalis-asusd-tdp is not installed"}
+    rc, out = run_text([str(tool), "status"])
+    if rc != 0 or "not found" in out:
+        return {"state": "unavailable", "detail": "needs the ASUS tools (asusctl) with asusd started once"}
+    if "Liberalis battery TDP: ON" in out:
+        return {"state": "on", "detail": out.strip()}
+    return {"state": "off", "detail": out.strip()}
+
+
+def undervolt_status() -> dict[str, str]:
+    cand = os.environ.get("LIBERALIS_POWER_GUI_UNDERVOLT_CLI") or shutil.which("liberalis-undervolt") or ""
+    if not cand or not os.access(cand, os.X_OK):
+        return {}
+    return run_kv([cand, "status", "--machine"], timeout=10)
+
+
+def onoff(v: str) -> str:
+    return {"true": "on", "false": "off"}.get(v, v or "?")
+
+
+def cardwire_summary(d: dict[str, str]) -> str:
+    bits = [f"Switch on battery: {onoff(d.get('cardwire_battery_switch', ''))}"]
+    if d.get("cardwire_ac_mode"):
+        bits.append(f"on AC: {d['cardwire_ac_mode'].capitalize()}")
+    return " · ".join(bits)
+
+
+def cardwire_detail(d: dict[str, str], cutoff_on: bool) -> str:
+    if d.get("cardwire_running") == "yes" and d.get("cardwire_source") == "unavailable":
+        return ("Cardwire is running, but its settings could not be read. "
+                "That is normal while the NVIDIA GPU is powered off.")
+    if d.get("cardwire_running") != "yes" and not d.get("cardwire_battery_switch") and d.get("cardwire_source") not in ("file", "unavailable", "cardwired"):
+        return "Cardwire is not installed. The battery cutoff works without it."
+    if d.get("cardwire_running") != "yes":
+        return (f"Cardwire is stopped. Saved setting: Switch mode on battery "
+                f"{onoff(d.get('cardwire_battery_switch', ''))} (from its config file).")
+    rows = [
+        ("Mode now", (d.get("cardwire_mode") or "?").capitalize()),
+        ("Switch mode on battery", onoff(d.get("cardwire_battery_switch", ""))),
+        ("Switch mode on AC power", (d.get("cardwire_ac_mode") or "?").capitalize()),
+        ("Experimental NVIDIA block", onoff(d.get("cardwire_nvidia_block", ""))),
+        ("Auto apply GPU state", onoff(d.get("cardwire_auto_apply", ""))),
+        ("External display auto-switch", onoff(d.get("cardwire_display_switch", ""))),
+    ]
+    text = "\n".join(f"{k}: {v}" for k, v in rows)
+    if cutoff_on and d.get("cardwire_battery_switch") == "true":
+        text += ("\n\nSwitch mode on battery should be off while the battery cutoff is on. "
+                 "Liberalis turns it off again the next time it runs.")
+    elif cutoff_on:
+        text += ("\n\nWhile the battery cutoff is on, Liberalis keeps Switch mode on battery off. "
+                 "It switches Cardwire to Integrated before it powers the GPU off, and back "
+                 "afterwards. The other settings stay as you set them.")
+    else:
+        text += ("\n\nTurning on the battery cutoff above turns Switch mode on battery off "
+                 "(Liberalis then does the switching) and back on when you turn the cutoff off.")
+    return text
+
+
+def pci_from_node(value: str) -> str:
+    """'/dev/dri/by-path/pci-0000\\:65\\:00.0-card' -> '0000:65:00.0'"""
+    name = value.replace("\\", "").rsplit("/", 1)[-1]
+    if name.startswith("pci-") and name.endswith("-card"):
+        return name[4:-5]
+    return ""
+
+
+class PowerState:
+    """Everything the app shows; fast parts every refresh, tool parts less often."""
+
+    def __init__(self):
+        self.slow_loaded = False
+        self.dgpu: dict[str, str] = {}
+        self.desktop: dict[str, str] = {}
+        self.tdp: dict[str, str] = {}
+        self.undervolt: dict[str, str] = {}
+        self.refresh_fast()
+
+    def refresh_fast(self) -> None:
+        self.source, self.battery_pct = power_source()
+        self.rate = energy_rate()
+        self.tuned = tuned_profile()
+        self.manager = power_manager()
+        self.asus_profile = platform_profile()
+        self.boost = boost_state()
+        self.tdp_now = tdp_live()
+        self.refresh60 = session_value("SWITCH_REFRESH", "0") == "1"
+        self.baloo = session_value("PAUSE_BALOO", "1") == "1"
+        self.boost_cap = boost_cap_conf() == "1"
+        self.now = datetime.datetime.now()
+
+    def refresh_slow(self) -> None:
+        self.refresh_dgpu()
+        self.refresh_tools()
+
+    def refresh_dgpu(self) -> None:
+        """Cardwire + dGPU cutoff. Heavy: several D-Bus reads into cardwired."""
+        self.dgpu = dgpu_status()
+        self.slow_loaded = True
+
+    def refresh_tools(self) -> None:
+        self.desktop = desktop_status()
+        self.tdp = tdp_status()
+        self.undervolt = undervolt_status()
+        self.slow_loaded = True
+
+    # convenience
+    @property
+    def dgpu_supported(self) -> bool:
+        return bool(self.dgpu) and not self.dgpu.get("dgpu_disable", "").startswith("none")
+
+    @property
+    def cutoff_on(self) -> bool:
+        return self.dgpu.get("cutoff") == "on"
+
+    @property
+    def desktop_on(self) -> bool:
+        return self.desktop.get("desktop_radeon") == "on"
+
+
+# ---------------------------------------------------------------------------
+# Widgets
+# ---------------------------------------------------------------------------
+
+def card_frame(border: str | None = None) -> tuple[QFrame, QVBoxLayout]:
+    card = QFrame()
+    card.setObjectName("card")
+    if border:
+        card.setStyleSheet(f"QFrame#card {{ border: 1px solid {border}; }}")
+    lay = QVBoxLayout(card)
+    lay.setContentsMargins(14, 12, 14, 12)
+    lay.setSpacing(6)
+    return card, lay
+
+
+def bold_check(text: str) -> QCheckBox:
+    box = QCheckBox(text)
+    f = box.font()
+    f.setBold(True)
+    box.setFont(f)
+    return box
+
+
+def bold_label(text: str) -> QLabel:
+    lab = wrapped(text)
+    f = lab.font()
+    f.setBold(True)
+    lab.setFont(f)
+    return lab
+
+
+class Tile(QFrame):
+    """One Status value: small grey caption, big value, optional note."""
+
+    def __init__(self, caption: str):
+        super().__init__()
+        self.setObjectName("card")
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(12, 10, 12, 10)
+        lay.setSpacing(2)
+        self.caption = muted(caption)
+        self.value = QLabel("…")
+        self.value.setWordWrap(True)
+        self.value.setStyleSheet("font-size: 17px; font-weight: 600; color: #FFFFFF;")
+        self.note = muted("")
+        lay.addWidget(self.caption)
+        lay.addWidget(self.value)
+        lay.addWidget(self.note)
+        lay.addStretch(1)
+
+    def set(self, value: str, note: str = "", colour: str | None = None) -> None:
+        self.value.setText(value)
+        self.value.setStyleSheet(
+            f"font-size: 17px; font-weight: 600; color: {colour or '#FFFFFF'};")
+        self.note.setText(note)
+        self.note.setVisible(bool(note))
+
+
+class PowerPanel(QWidget):
+    """Sidebar + sections. Embeddable (Liberalis Center, later)."""
+
+    def __init__(self, dry_run: bool = False, parent=None):
+        super().__init__(parent)
+        self.dry_run = dry_run
+        self.state = PowerState()
+        self.state.refresh_slow()
+        self._proc: QProcess | None = None
+        self._proc_action = ""
+        self._proc_out = ""
+        self._tick = 0
+        self._cardwire_at = datetime.datetime.min
+        self._busy_widgets: list[QWidget] = []
+
+        root = QHBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(16)
+        self.nav = QListWidget()
+        self.nav.setObjectName("nav")
+        self.nav.setFixedWidth(150)
+        self.nav.setStyleSheet(
+            f"QListWidget#nav {{ background: {BG}; border: none; color: {FG}; font-size: 15px; outline: 0; }}"
+            f"QListWidget#nav::item {{ padding: 10px 12px; border-radius: 6px; margin: 2px 0; }}"
+            f"QListWidget#nav::item:selected {{ background: {MAGENTA}; color: #FFFFFF; }}"
+            f"QListWidget#nav::item:hover:!selected {{ background: #262626; }}"
+        )
+        for key in SECTIONS:
+            QListWidgetItem(SECTION_NAMES[key], self.nav)
+        root.addWidget(self.nav)
+
+        right = QVBoxLayout()
+        right.setSpacing(8)
+        self.stack = QStackedWidget()
+        right.addWidget(self.stack, 1)
+        self.result = QLabel("")
+        self.result.setWordWrap(True)
+        self.result.setVisible(False)
+        self.details_btn = QPushButton("Show details")
+        self.details_btn.setVisible(False)
+        self.details_btn.clicked.connect(self._toggle_details)
+        self.details = QTextEdit()
+        self.details.setReadOnly(True)
+        self.details.setFixedHeight(120)
+        self.details.setVisible(False)
+        rrow = QHBoxLayout()
+        rrow.addWidget(self.result, 1)
+        rrow.addWidget(self.details_btn, 0, Qt.AlignTop)
+        right.addLayout(rrow)
+        right.addWidget(self.details)
+        self.updated = muted("")
+        right.addWidget(self.updated)
+        root.addLayout(right, 1)
+
+        self.pages = {
+            "status": self._build_status(),
+            "gpu": self._build_gpu(),
+            "battery": self._build_battery(),
+            "cpu": self._build_cpu(),
+        }
+        for key in SECTIONS:
+            self.stack.addWidget(self._scroll(self.pages[key]))
+        self.nav.currentRowChanged.connect(self._on_section)
+        self.nav.setCurrentRow(0)
+
+        self.update_view()
+        self.timer = QTimer(self)
+        self.timer.setInterval(REFRESH_MS)
+        self.timer.timeout.connect(self.refresh)
+        self.timer.start()
+
+    # ---- layout helpers --------------------------------------------------
+    @staticmethod
+    def _scroll(page: QWidget) -> QScrollArea:
+        sc = QScrollArea()
+        sc.setWidgetResizable(True)
+        sc.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        sc.setWidget(page)
+        return sc
+
+    @staticmethod
+    def _page(heading: str, intro: str) -> tuple[QWidget, QVBoxLayout]:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(0, 0, 8, 0)
+        lay.setSpacing(10)
+        lay.addWidget(title(heading))
+        lay.addWidget(muted(intro))
+        return page, lay
+
+    def show_section(self, key: str) -> None:
+        self.nav.setCurrentRow(SECTIONS.index(key))
+
+    def _on_section(self, row: int) -> None:
+        self.stack.setCurrentIndex(row)
+        # Opening the GPU tab: refresh Cardwire now (otherwise only every 30 s).
+        if 0 <= row < len(SECTIONS) and SECTIONS[row] == "gpu" and hasattr(self, "tiles"):
+            self.state.refresh_dgpu()
+            self._cardwire_at = datetime.datetime.now()
+            self.update_view()
+
+    # ---- Status --------------------------------------------------------
+    def _build_status(self) -> QWidget:
+        page, lay = self._page(
+            "Status", "Live readings. They update every few seconds; nothing here changes a setting.")
+        grid = QGridLayout()
+        grid.setSpacing(10)
+        self.tiles: dict[str, Tile] = {}
+        spec = (
+            ("source", "Power source"), ("rate", "Battery draw (energy-rate)"),
+            ("tuned", "TuneD profile"), ("asus", "ASUS profile (asusd)"),
+            ("boost", "CPU boost"), ("tdp", "Power limits now (TDP)"),
+            ("gpu", "NVIDIA GPU"), ("cardwire", "Cardwire"),
+            ("desktop", "Desktop GPU"), ("manager", "Power profile manager"),
+        )
+        for i, (key, cap) in enumerate(spec):
+            t = Tile(cap)
+            self.tiles[key] = t
+            grid.addWidget(t, i // 2, i % 2)
+        lay.addLayout(grid)
+        self.watch_notice = wrapped("")
+        self.watch_notice.setObjectName("warn")
+        self.watch_notice.setVisible(False)
+        lay.addWidget(self.watch_notice)
+        row = QHBoxLayout()
+        self.watch_btn_status = QPushButton("Turn the cutoff back on")
+        self.watch_btn_status.setObjectName("primary")
+        self.watch_btn_status.clicked.connect(lambda: self.run_root("dgpu-cutoff-on"))
+        self.watch_btn_status.setVisible(False)
+        row.addWidget(self.watch_btn_status)
+        row.addStretch(1)
+        lay.addLayout(row)
+        lay.addStretch(1)
+        return page
+
+    # ---- GPU -----------------------------------------------------------
+    def _build_gpu(self) -> QWidget:
+        page, lay = self._page(
+            "GPU", "The NVIDIA GPU uses about 10 W even when idle. These settings keep it off "
+                   "while you're on battery.")
+        self.watch_card, wcl = card_frame()
+        wcl.addWidget(bold_label("Cutoff turned off automatically"))
+        self.watch_text = wrapped("")
+        self.watch_text.setObjectName("warn")
+        wcl.addWidget(self.watch_text)
+        row = QHBoxLayout()
+        self.watch_btn = QPushButton("Turn the cutoff back on")
+        self.watch_btn.setObjectName("primary")
+        self.watch_btn.clicked.connect(lambda: self.run_root("dgpu-cutoff-on"))
+        row.addWidget(self.watch_btn)
+        row.addStretch(1)
+        wcl.addLayout(row)
+        self.watch_card.setVisible(False)
+        lay.addWidget(self.watch_card)
+        self._busy_widgets.append(self.watch_btn)
+        self._busy_widgets.append(self.watch_btn_status)
+
+        card, cl = card_frame()
+        self.cut_check = bold_check(DGPU_CUTOFF["title"])
+        self.cut_check.clicked.connect(self._on_cut_clicked)
+        cl.addWidget(self.cut_check)
+        cl.addWidget(wrapped(DGPU_CUTOFF["description"]))
+        cl.addWidget(muted("Off by default. It waits while a game or CUDA app uses the GPU and "
+                           "tries again every 3 minutes."))
+        self.cut_hint = muted("")
+        cl.addWidget(self.cut_hint)
+        lay.addWidget(card)
+        self._busy_widgets.append(self.cut_check)
+
+        card, cl = card_frame()
+        cl.addWidget(bold_label("Restore GPU now"))
+        cl.addWidget(wrapped("Turns the NVIDIA GPU back on right away (dgpu_disable=0, then a PCI "
+                             "rescan). Use it if the GPU is missing while plugged in. If it still "
+                             "doesn't show up, reboot while plugged in."))
+        row = QHBoxLayout()
+        self.restore_btn = QPushButton("Restore GPU now")
+        self.restore_btn.setObjectName("primary")
+        self.restore_btn.clicked.connect(lambda: self.run_root("dgpu-restore"))
+        row.addWidget(self.restore_btn)
+        row.addStretch(1)
+        cl.addLayout(row)
+        self.restore_hint = muted("")
+        cl.addWidget(self.restore_hint)
+        lay.addWidget(card)
+        self._busy_widgets.append(self.restore_btn)
+
+        card, cl = card_frame()
+        cl.addWidget(bold_label("Cardwire"))
+        self.cw_text = wrapped("")
+        cl.addWidget(self.cw_text)
+        cl.addWidget(muted("Read live from the running Cardwire service, the same values the Cardwire app shows."))
+        lay.addWidget(card)
+
+        card, cl = card_frame()
+        self.desk_check = bold_check(DESKTOP_RADEON["title"])
+        self.desk_check.clicked.connect(self._on_desk_clicked)
+        cl.addWidget(self.desk_check)
+        cl.addWidget(wrapped(DESKTOP_RADEON["description"]))
+        warn = wrapped("While it is on, monitors on ports wired to the NVIDIA GPU stay dark. On the "
+                       "ROG Zephyrus G14 (2025), that is the HDMI port and the right-hand USB-C port; "
+                       "use the left-hand USB-C port for a monitor.")
+        warn.setObjectName("warn")
+        cl.addWidget(warn)
+        self.desk_hint = muted("")
+        cl.addWidget(self.desk_hint)
+        lay.addWidget(card)
+        self._busy_widgets.append(self.desk_check)
+        lay.addStretch(1)
+        return page
+
+    def _warning_box(self, spec: dict) -> QMessageBox:
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Warning)
+        box.setWindowTitle(spec["warning_title"])
+        box.setText(spec["warning"])
+        box.setInformativeText(spec["warning_more"])
+        box.ok_btn = box.addButton("Turn it on", QMessageBox.AcceptRole)
+        box.addButton(QMessageBox.Cancel)
+        box.setDefaultButton(QMessageBox.Cancel)
+        return box
+
+    def confirm(self, spec: dict) -> bool:
+        """The warning before turning a GPU setting on. Tests replace this."""
+        box = self._warning_box(spec)
+        box.exec()
+        return box.clickedButton() is box.ok_btn
+
+    def _on_cut_clicked(self, checked: bool) -> None:
+        if checked and not self.confirm(DGPU_CUTOFF):
+            self._set_check(self.cut_check, False)
+            return
+        self.run_root("dgpu-cutoff-on" if checked else "dgpu-cutoff-off")
+
+    def _on_desk_clicked(self, checked: bool) -> None:
+        if checked and not self.confirm(DESKTOP_RADEON):
+            self._set_check(self.desk_check, False)
+            return
+        self.run_root(DESKTOP_RADEON["on_action"] if checked else DESKTOP_RADEON["off_action"])
+
+    # ---- Battery -------------------------------------------------------
+    def _build_battery(self) -> QWidget:
+        page, lay = self._page(
+            "Battery", "Extra battery savers. Liberalis applies them when you unplug and undoes "
+                       "them when you plug in.")
+        card, cl = card_frame()
+        self.hz_check = bold_check("60 Hz on battery")
+        self.hz_check.clicked.connect(lambda c: self.run_user(["refresh", "on" if c else "off"], "60 Hz on battery"))
+        cl.addWidget(self.hz_check)
+        cl.addWidget(wrapped("The built-in screen runs at 60 Hz on battery and at its highest refresh "
+                             "rate when plugged in. The screen goes dark for a moment when it switches."))
+        cl.addWidget(muted("Off by default. Just for you; no password needed."))
+        lay.addWidget(card)
+
+        card, cl = card_frame()
+        self.tdp_check = bold_check("Battery power limit (TDP)")
+        self.tdp_check.clicked.connect(lambda c: self.run_root("tdp-on" if c else "tdp-off"))
+        cl.addWidget(self.tdp_check)
+        cl.addWidget(wrapped(f"On battery, the CPU and GPU together are limited to {TDP_TARGETS} "
+                             "through asusd. Plugged in, the full limits come back."))
+        self.tdp_hint = muted("")
+        cl.addWidget(self.tdp_hint)
+        lay.addWidget(card)
+        self._busy_widgets.append(self.tdp_check)
+
+        card, cl = card_frame()
+        cl.addWidget(bold_label("CPU boost on battery"))
+        self.boost_text = wrapped("")
+        cl.addWidget(self.boost_text)
+        cl.addWidget(muted("To keep boost on battery, add BATTERY_BOOST_CAP=0 to /etc/liberalis/power.conf "
+                           "(needs sudo), then run: sudo liberalis-power apply"))
+        lay.addWidget(card)
+
+        card, cl = card_frame()
+        self.baloo_check = bold_check("Pause file indexing on battery")
+        self.baloo_check.clicked.connect(lambda c: self.run_user(["baloo", "on" if c else "off"], "Pause file indexing"))
+        cl.addWidget(self.baloo_check)
+        cl.addWidget(wrapped("KDE's file search (Baloo) pauses on battery and picks up again when you plug in."))
+        cl.addWidget(muted("On by default. Just for you; no password needed."))
+        lay.addWidget(card)
+        lay.addStretch(1)
+        return page
+
+    # ---- CPU -----------------------------------------------------------
+    def _build_cpu(self) -> QWidget:
+        page, lay = self._page("CPU", "Processor settings.")
+        card, cl = card_frame()
+        cl.addWidget(bold_label("CPU undervolt"))
+        cl.addWidget(wrapped("An opt-in AMD Curve Optimizer undervolt for supported Ryzen laptop CPUs: "
+                             "less heat and power at the same speed, with Reset to stock and a boot "
+                             "safety check."))
+        self.uv_text = muted("")
+        cl.addWidget(self.uv_text)
+        row = QHBoxLayout()
+        self.uv_btn = QPushButton("Open CPU undervolt…")
+        self.uv_btn.clicked.connect(self._open_undervolt)
+        row.addWidget(self.uv_btn)
+        row.addStretch(1)
+        cl.addLayout(row)
+        lay.addWidget(card)
+
+        card, cl = card_frame()
+        cl.addWidget(bold_label("Power profile manager"))
+        self.mgr_text = wrapped("")
+        cl.addWidget(self.mgr_text)
+        cl.addWidget(muted("Change it in Liberalis Welcome > Optional add-ons (it installs or removes the "
+                           "ASUS tools)."))
+        lay.addWidget(card)
+        lay.addStretch(1)
+        return page
+
+    def _open_undervolt(self) -> None:
+        prog = os.environ.get("LIBERALIS_POWER_GUI_WELCOME", "liberalis-welcome")
+        if not QProcess.startDetached(prog, ["--undervolt"]):
+            self.show_result(False, f"Could not start {prog} --undervolt.")
+
+    # ---- updating ------------------------------------------------------
+    @staticmethod
+    def _set_check(box: QCheckBox, value: bool) -> None:
+        box.blockSignals(True)
+        box.setChecked(value)
+        box.blockSignals(False)
+
+    def refresh(self) -> None:
+        self._tick += 1
+        self.state.refresh_fast()
+        if self._tick % SLOW_EVERY == 0:
+            self.state.refresh_tools()
+        now = datetime.datetime.now()
+        # Cardwire properties: every 30 s, not every 3 s (cardwired logs each Get at INFO).
+        if (now - self._cardwire_at).total_seconds() >= CARDWIRE_MS / 1000:
+            self.state.refresh_dgpu()
+            self._cardwire_at = now
+        self.update_view()
+
+    def refresh_all(self) -> None:
+        self.state.refresh_fast()
+        self.state.refresh_tools()
+        self.state.refresh_dgpu()
+        self._cardwire_at = datetime.datetime.now()
+        self.update_view()
+
+    def update_view(self) -> None:
+        s = self.state
+        busy = self._proc is not None
+        t = self.tiles
+        if s.source == "ac":
+            t["source"].set("Plugged in", f"Battery {s.battery_pct}%" if s.battery_pct else "")
+        else:
+            t["source"].set("On battery", f"Battery {s.battery_pct}%" if s.battery_pct else "", MAGENTA)
+        if s.rate is None:
+            t["rate"].set("n/a", "No battery reading")
+        else:
+            t["rate"].set(f"{s.rate:.1f} W", "Unplug for a real number" if s.source == "ac" else "")
+        t["tuned"].set(s.tuned)
+        t["asus"].set(s.asus_profile, "" if s.manager == "asusctl" else "Set by TuneD (tuned-ppd)")
+        t["boost"].set(s.boost)
+        t["tdp"].set(s.tdp_now)
+        d = s.dgpu
+        if not d:
+            t["gpu"].set("unknown", "liberalis-dgpu-cutoff is not installed")
+        elif not s.dgpu_supported:
+            t["gpu"].set("On" if d.get("nvidia_on_pci") == "yes" else "Not found",
+                         "Not applicable: no ASUS dgpu_disable switch on this machine")
+        elif d.get("reboot_recommended") == "yes":
+            # V1.2.6: a kernel task is stuck in PCI hot-plug, or the GPU did not
+            # come back after plug-in. Nothing more is tried until a reboot.
+            t["gpu"].set(
+                "Reboot recommended",
+                (d.get("reboot_recommended_detail") or "The NVIDIA GPU is stuck.")
+                + " Reboot while plugged in; the GPU comes back at boot.",
+                DANGER)
+        elif d.get("stuck_half_state") == "yes":
+            t["gpu"].set(
+                "Stuck",
+                "Firmware says off, but the GPU is still on the PCI bus. "
+                "Use Restore GPU now, or unplug to finish the cutoff.",
+                DANGER)
+        else:
+            off = d.get("dgpu_disable") == "1"
+            note = f"dgpu_disable={d.get('dgpu_disable', '?')} · battery cutoff {d.get('cutoff', 'off')}"
+            if off and d.get("set_by_liberalis") == "yes":
+                note += " · switched off by Liberalis"
+            if off and d.get("dgpu_rail") == "off":
+                note += " · power rail off"
+            elif off and d.get("dgpu_rail") == "on":
+                note += " · power rail still ON (not saving power)"
+            if off:
+                title, color = "Powered off", MAGENTA
+            elif d.get("nvidia_on_pci") == "yes":
+                title, color = "On", None
+            elif d.get("gpu_restore") == "failed":
+                title, color = "Restore failed", DANGER
+                note += " · dgpu_disable is 0 but the GPU is not on the PCI bus"
+            elif d.get("gpu_restore") == "pending":
+                title, color = "Restoring", WARN
+                note += " · waiting for the NVIDIA GPU to reappear on the PCI bus"
+            else:
+                title, color = "Missing", WARN
+            t["gpu"].set(title, note, color)
+        if d.get("cardwire_running") == "yes":
+            cw_mode = d.get("cardwire_mode", "")
+            summary = cardwire_summary(d)
+            if d.get("cardwire_source") == "unavailable" or (not cw_mode and not d.get("cardwire_battery_switch")):
+                summary = "Running (settings could not be read; normal while the NVIDIA GPU is off)"
+            t["cardwire"].set((cw_mode or "running").capitalize(), summary,
+                              WARN if (s.cutoff_on and d.get("cardwire_battery_switch") == "true") else None)
+        elif d.get("cardwire_down") == "yes":
+            t["cardwire"].set("Stopped",
+                              "The Cardwire app will fail with “name is not activatable” until cardwired is started.",
+                              DANGER)
+        elif d.get("cardwire_battery_switch") or d.get("cardwire_source") in ("file", "unavailable", "cardwired"):
+            t["cardwire"].set("Stopped", cardwire_summary(d) or "Installed, not running")
+        else:
+            t["cardwire"].set("Not installed", "")
+        self.cw_text.setText(cardwire_detail(d, s.cutoff_on))
+        ds = s.desktop
+        if not ds:
+            t["desktop"].set("All GPUs", "")
+        else:
+            sess = ds.get("this_session", "")
+            sub = ("This login: Radeon only" if sess else
+                   ("Takes effect at your next login" if s.desktop_on else ""))
+            if s.desktop_on and ds.get("nvidia_currently") == "off":
+                sub = (sub + " · " if sub else "") + "card currently off"
+            t["desktop"].set("Radeon only" if s.desktop_on else "All GPUs", sub)
+        t["manager"].set(manager_label(s.manager))
+
+        # GPU section
+        sup = s.dgpu_supported
+        self._set_check(self.cut_check, s.cutoff_on)
+        self.cut_check.setEnabled(sup and not busy)
+        if not d:
+            self.cut_hint.setText("Not available: liberalis-dgpu-cutoff is not installed (run the V1.2.2 upgrade).")
+        elif not sup:
+            self.cut_hint.setText("Not applicable: this machine has no ASUS dgpu_disable switch.")
+        else:
+            last = d.get("last", "none")
+            self.cut_hint.setText(f"Now: {'on' if s.cutoff_on else 'off'}. Last result: {last}")
+        self.restore_btn.setEnabled(sup and not busy)
+        self.restore_hint.setText(
+            "" if sup else "Not available: this laptop has no ASUS dgpu_disable switch.")
+        self.restore_hint.setVisible(not sup)
+        auto = d.get("cutoff_autodisabled") == "yes"
+        detail = (d.get("cutoff_autodisabled_detail") or
+                  "The NVIDIA GPU cutoff was turned off automatically after two boots "
+                  "that did not finish the cutoff after login.")
+        if hasattr(self, "watch_card"):
+            self.watch_card.setVisible(auto)
+            self.watch_text.setText(detail + " You can turn it back on here.")
+            self.watch_btn.setEnabled(sup and not busy)
+        if hasattr(self, "watch_notice"):
+            self.watch_notice.setText(detail)
+            self.watch_notice.setVisible(auto)
+            self.watch_btn_status.setVisible(auto)
+            self.watch_btn_status.setEnabled(sup and not busy)
+        if auto:
+            t["gpu"].set("Cutoff off", "Automatically disabled: two boots did not finish the cutoff after login.",
+                         DANGER)
+        dsup = ds.get("supported") == "yes"
+        self._set_check(self.desk_check, s.desktop_on)
+        self.desk_check.setEnabled((dsup or s.desktop_on) and not busy)
+        if not ds:
+            self.desk_hint.setText("Not available: liberalis-desktop-gpu is not installed (run the V1.2.2 upgrade).")
+        elif not dsup and not s.desktop_on:
+            self.desk_hint.setText(f"Not available: {ds.get('reason') or 'no Radeon + NVIDIA pair found'}.")
+        else:
+            bits = [f"Now: {'on' if s.desktop_on else 'off'}."]
+            if s.desktop_on and ds.get("nvidia_currently") == "off":
+                bits.append("Card currently off.")
+            addr = pci_from_node(ds.get("kwin_value", ""))
+            if addr:
+                bits.append(f"Radeon iGPU found at {addr}.")
+            if ds.get("last_skipped"):
+                bits.append(f"Last login: {ds['last_skipped']}")
+            self.desk_hint.setText(" ".join(bits))
+
+        # Battery section
+        self._set_check(self.hz_check, s.refresh60)
+        self._set_check(self.baloo_check, s.baloo)
+        tdp = s.tdp.get("state", "unavailable")
+        self._set_check(self.tdp_check, tdp == "on")
+        hybrid = s.manager == "asusctl"
+        self.tdp_check.setEnabled(tdp != "unavailable" and hybrid and not busy)
+        if tdp == "unavailable":
+            self.tdp_hint.setText(f"Not available: {s.tdp.get('detail', '')}.")
+        elif not hybrid:
+            self.tdp_hint.setText("Not available with TuneD only (tuned-ppd): it needs the ASUS hybrid power manager.")
+        else:
+            self.tdp_hint.setText(f"Now: {tdp}. Limits right now: {s.tdp_now}.")
+        if not hybrid:
+            self.boost_text.setText("With TuneD only (tuned-ppd), TuneD's own profiles decide boost. "
+                                    f"Boost now: {s.boost}.")
+        elif s.boost_cap:
+            self.boost_text.setText("On battery, CPU boost is turned off to save power (it comes back when "
+                                    f"you plug in). Boost now: {s.boost}.")
+        else:
+            self.boost_text.setText(f"CPU boost stays on, on battery (BATTERY_BOOST_CAP=0). Boost now: {s.boost}.")
+
+        # CPU section
+        uv = s.undervolt
+        supported = uv.get("supported") == "yes"
+        configured = uv.get("configured", "stock") not in ("", "stock")
+        if not uv:
+            self.uv_text.setText("Not available: liberalis-undervolt is not installed.")
+        elif supported or configured:
+            gen = uv.get("generation_name") or "this CPU"
+            now = uv.get("configured", "stock")
+            self.uv_text.setText(f"{gen}. Set: {now if now != 'stock' else 'stock (no undervolt)'}. "
+                                 f"Active now: {uv.get('active', 'no')}.")
+        else:
+            self.uv_text.setText(f"Not available on this CPU: {uv.get('reason') or 'not in the supported list'}.")
+        self.uv_btn.setEnabled(bool(uv) and (supported or configured))
+        self.mgr_text.setText(f"{manager_label(s.manager)}. The ASUS hybrid gives ROG Control Center, Fn+F5 "
+                              "and the best battery life; TuneD only uses Plasma's power profile slider.")
+        self.updated.setText(
+            f"Updated {s.now.strftime('%H:%M:%S')} · status every {REFRESH_MS // 1000} s"
+            f" · Cardwire every {CARDWIRE_MS // 1000} s"
+            + (" · dry run (no changes are made)" if self.dry_run else ""))
+
+    # ---- running commands ----------------------------------------------
+    def _start(self, program: str, args: list[str], action: str) -> None:
+        if self._proc is not None:
+            return
+        self._proc_action = ACTION_LABELS.get(action, action)
+        self._proc_out = ""
+        self._proc = QProcess(self)
+        self._proc.setProcessChannelMode(QProcess.MergedChannels)
+        self._proc.readyReadStandardOutput.connect(self._on_output)
+        self._proc.finished.connect(self._on_finished)
+        self._proc.errorOccurred.connect(self._on_error)
+        self.show_result(None, f"{self._proc_action}: working…")
+        self.update_view()
+        self._proc.start(program, args)
+
+    def root_command(self, action: str) -> tuple[str, list[str]]:
+        helper = os.environ.get("LIBERALIS_POWER_GUI_HELPER", str(libexec() / "liberalis-power-helper"))
+        if self.dry_run:
+            return helper, ["--dry-run", action]
+        return os.environ.get("LIBERALIS_POWER_GUI_PKEXEC", "pkexec"), [helper, action]
+
+    def run_root(self, action: str) -> None:
+        prog, args = self.root_command(action)
+        self._start(prog, args, action)
+
+    def run_user(self, args: list[str], label: str) -> None:
+        if self.dry_run:
+            self.show_result(True, f"{label}: would run {cli()} {' '.join(args)}")
+            return
+        self._start(cli(), args, label)
+
+    def _on_output(self) -> None:
+        if self._proc is not None:
+            self._proc_out += bytes(self._proc.readAllStandardOutput()).decode(errors="replace")
+
+    def _on_error(self, _err) -> None:
+        if self._proc is not None and self._proc.state() == QProcess.NotRunning:
+            self._finish(127)
+
+    def _on_finished(self, code: int, _status) -> None:
+        self._on_output()
+        self._finish(code)
+
+    def _finish(self, code: int) -> None:
+        action, out = self._proc_action, self._proc_out
+        proc, self._proc = self._proc, None
+        if proc is not None:
+            proc.deleteLater()
+        lines = [ln for ln in out.splitlines() if ln.strip()]
+        shown = [ln for ln in lines if not ln.startswith(("RESULT_", "would run"))]
+        if code == 0:
+            msg = shown[-1] if shown else "done."
+            self.show_result(True, f"{action}: {msg}", out)
+        elif code in (126, 127) and not lines:
+            self.show_result(False, f"{action}: cancelled (no password given) or could not start.", out)
+        elif any("already has custom battery limits" in ln for ln in lines):
+            self.show_result(
+                None,
+                f"{action}: this profile already has different custom battery limits. "
+                "Liberalis left them alone. Only differing values need --force "
+                "(sudo liberalis-asusd-tdp on --force) if you want to replace them.",
+                out)
+        else:
+            err = next((ln for ln in lines if ln.startswith(("ERROR", "WARNING"))), shown[-1] if shown else "")
+            self.show_result(False, f"{action} failed (exit {code}). {err}".strip(), out)
+        self.refresh_all()
+
+    def show_result(self, ok: bool | None, text: str, log: str = "") -> None:
+        colour = MUTED if ok is None else (FG if ok else DANGER)
+        self.result.setStyleSheet(f"color: {colour};")
+        self.result.setText(("✓ " if ok else ("✗ " if ok is False else "")) + text)
+        self.result.setVisible(True)
+        self.details.setPlainText(log)
+        self.details_btn.setVisible(bool(log.strip()))
+        if not log.strip():
+            self.details.setVisible(False)
+
+    def _toggle_details(self) -> None:
+        self.details.setVisible(not self.details.isVisible())
+        self.details_btn.setText("Hide details" if self.details.isVisible() else "Show details")
+
+
+class PowerWindow(QMainWindow):
+    def __init__(self, args):
+        super().__init__()
+        self.setWindowTitle("Liberalis Power")
+        self.resize(900, 720)
+        self.setMinimumSize(760, 560)
+        icon = QIcon.fromTheme("liberalis-power")
+        if icon.isNull():
+            pix = load_logo(128)
+            if pix:
+                icon = QIcon(pix)
+        self.setWindowIcon(icon)
+        central = QWidget()
+        central.setObjectName("central")
+        self.setCentralWidget(central)
+        root = QVBoxLayout(central)
+        root.setContentsMargins(28, 20, 28, 16)
+        root.setSpacing(12)
+        header = QHBoxLayout()
+        logo = QLabel()
+        pix = load_logo(56)
+        if pix:
+            logo.setPixmap(pix)
+        else:
+            logo.setText("Liberalis")
+            logo.setObjectName("subtitle")
+        header.addWidget(logo)
+        name = QLabel("Power")
+        name.setStyleSheet(f"color: {MAGENTA}; font-size: 22px; font-weight: 600; padding-left: 6px;")
+        header.addWidget(name, 0, Qt.AlignVCenter)
+        header.addStretch(1)
+        root.addLayout(header)
+        line = QFrame()
+        line.setFixedHeight(1)
+        line.setStyleSheet(f"background: {BORDER};")
+        root.addWidget(line)
+        self.panel = PowerPanel(dry_run=args.dry_run)
+        root.addWidget(self.panel, 1)
+        foot = QLabel(f"LiberalisOS  45 (Zephyr)  ·  {BUILD_LABEL}")
+        foot.setObjectName("footer")
+        foot.setAlignment(Qt.AlignRight)
+        root.addWidget(foot)
+        if args.section:
+            self.panel.show_section(args.section)
+
+
+# ---------------------------------------------------------------------------
+# Screenshots (the test suite renders every section)
+# ---------------------------------------------------------------------------
+
+def take_screenshots(window: PowerWindow, dest: Path) -> list[Path]:
+    dest.mkdir(parents=True, exist_ok=True)
+    app = QApplication.instance()
+    panel = window.panel
+    panel.timer.stop()
+    out = []
+
+    def grab(name: str, widget: QWidget | None = None) -> None:
+        for _ in range(3):
+            app.processEvents()
+        pix: QPixmap = (widget or window).grab()
+        p = dest / f"{name}.png"
+        pix.save(str(p))
+        out.append(p)
+
+    for i, key in enumerate(SECTIONS):
+        panel.show_section(key)
+        grab(f"p{i + 1}-{key}")
+        if key == "gpu":   # the lower half of the GPU page too
+            sc = panel.stack.currentWidget()
+            app.processEvents()
+            sc.verticalScrollBar().setValue(sc.verticalScrollBar().maximum())
+            grab("p2b-gpu-lower")
+            sc.verticalScrollBar().setValue(0)
+    # The two warnings, shown the way the app shows them
+    for name, spec in (("p5-gpu-cutoff-warning", DGPU_CUTOFF), ("p6-desktop-radeon-warning", DESKTOP_RADEON)):
+        panel.show_section("gpu")
+        box = panel._warning_box(spec)
+        box.show()
+        grab(name, box)
+        box.close()
+    # A finished action, as it looks after "Restore GPU now"
+    panel.show_section("gpu")
+    panel.show_result(True, "Restore GPU: NVIDIA GPU is back at 0000:64:00.0",
+                      "dgpu_disable=0\nNVIDIA GPU is back at 0000:64:00.0\nRESULT_OK dgpu-restore\n")
+    grab("p7-gpu-restored")
+    return out
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    p = argparse.ArgumentParser(description="Liberalis Power: battery, GPU and performance settings")
+    p.add_argument("--section", choices=SECTIONS, default=None, help="Open this section")
+    p.add_argument("--dry-run", action="store_true", help="Show what would run; change nothing")
+    p.add_argument("--screenshot-dir", type=Path, default=None, help="Write a PNG of each section and exit")
+    return p.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv if argv is not None else sys.argv[1:])
+    app = QApplication(sys.argv[:1])
+    app.setApplicationName("Liberalis Power")
+    app.setOrganizationName("LiberalisOS")
+    app.setDesktopFileName("liberalis-power")
+    apply_theme(app)
+    window = PowerWindow(args)
+    window.show()
+    if args.screenshot_dir:
+        for p in take_screenshots(window, args.screenshot_dir):
+            print(p)
+        return 0
+    return app.exec()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

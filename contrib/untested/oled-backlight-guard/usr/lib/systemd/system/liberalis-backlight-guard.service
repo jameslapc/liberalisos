@@ -1,0 +1,16 @@
+[Unit]
+Description=Liberalis: restore AMD panel backlight if it dropped after NVIDIA phantom backlight appeared
+Documentation=file:///usr/libexec/liberalis/liberalis-backlight-guard
+# Started only by udev when nvidia_* is added. Not enabled at boot.
+# Do not order this against liberalis-dgpu-cutoff: the helper only reads
+# and writes /sys/class/backlight/amdgpu_bl*/brightness.
+DefaultDependencies=no
+After=systemd-udevd.service
+ConditionPathExists=/sys/class/backlight
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/liberalis/liberalis-backlight-guard
+Nice=10
+# Wait 10s + retry 10s, plus a little margin.
+TimeoutStartSec=60

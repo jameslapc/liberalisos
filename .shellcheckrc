@@ -1,0 +1,4 @@
+# V1.2.5: ShellCheck settings for validate.sh.
+# SC1003 (info) is a false alarm for tr -d '\\' (delete backslashes) in
+# the Plasma env script; that code is correct.
+disable=SC1003
