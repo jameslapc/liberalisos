@@ -575,7 +575,8 @@ resume_settle() {
             if [ "$marker_age" -gt "$stale" ]; then
                 log "WARNING resume-settle: the sleep marker is still there after ${stale}s awake (did the post-resume hook run?); ignoring it"
                 rm -f "$SLEEPING"
-                prev_marker=0; start_tok=""; marker_start=""
+                retry_later "the sleep marker was still there after ${stale}s awake"
+                return 0
             fi
         else
             # Keep marker_age until the resumed-at check: a post hook that

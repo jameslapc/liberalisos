@@ -63,7 +63,9 @@ changelogs are kept as `CHANGELOG-V1.x.md`.
     `/proc/uptime` does not. The unit `TimeoutStartSec` is 15 min as a
     last-resort backstop. If the machine resumes again while the settle unit
     is waiting for the cutoff lock, the cut is handed to the 3-minute retry
-    instead of proceeding.
+    instead of proceeding. A leftover sleep marker that is still present
+    after the stale limit is removed and the cut is handed to the retry;
+    it is not treated as settled.
   - The offline hotfix tests are in `scripts/hotfixes/`, pointed at the
     repository layout. Checks that only tested the laptop install and
     rollback scripts were dropped, because those scripts are not part of

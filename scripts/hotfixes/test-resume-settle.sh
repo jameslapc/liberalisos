@@ -279,8 +279,10 @@ unset LIBERALIS_DGPU_TEST_CLOCK
 echo "== resume-settle: leftover marker (post hook never ran) is ignored after SLEEP_MARK_STALE"
 gpu_on_battery; resumed $(( $(now) - 100 )); mark_sleep $(( $(now) - 100 )) 555
 out=$(LIBERALIS_DGPU_SLEEP_MARK_STALE=3 settle)
-[ "$(ATTR)" = 1 ] && echo "$out" | grep -q 'WARNING resume-settle: the sleep marker is still there after 3s awake' \
-  && [ ! -e "$F/run/sleeping" ] && ok "settle: stale marker ignored with a WARNING, then cut" || bad "stale: $out"
+[ "$(ATTR)" = 0 ] && echo "$out" | grep -q 'WARNING resume-settle: the sleep marker is still there after 3s awake' \
+  && [ ! -e "$F/run/sleeping" ] && echo "$out" | grep -q 'trying again in 3 minutes' \
+  && ! echo "$out" | grep -q 'cutting now' \
+  && ok "settle: stale marker removed, no cut, retry later" || bad "stale: $out"
 
 echo "== resume-settle: resumed again while waiting for the lock: retry, no silent exit"
 gpu_on_battery; resumed $(( $(now) - 100 ))
