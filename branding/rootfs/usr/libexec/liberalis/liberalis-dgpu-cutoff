@@ -32,12 +32,12 @@
 # The early path does not start nvidia-powerd or restart cardwired (the
 # shutdown transaction would conflict). If the GPU appears, it waits briefly
 # for the nvidia driver to bind so a probe is not still in flight, then the
-# rest of shutdown tears the GPU down normally. Pass 2 (Xiaowen M-1): the
+# rest of shutdown tears the GPU down normally. Pass 2 (M-1): the
 # early path still does not call cardwire_back; apply on AC and session-up
 # restore the saved Cardwire mode if MARK is gone, cardwire-mode.prev
 # remains, and dgpu_disable is 0 (never during shutdown, never on battery
 # while a cut is active, never when attr is still 1 with no Liberalis cut).
-# BUILD_ID stays v1.2.6.
+# BUILD_ID is v1.2.6.4.
 #
 # V1.2.6.4 (G14 black screen after an overnight sleep, 4 Dec 2026): the
 # charger was pulled while the laptop slept with the dGPU on. The kernel
@@ -532,6 +532,8 @@ resume_settle() {
     soft=$(settle_conf SETTLE_SOFT_MAX DGPU_SETTLE_SOFT_MAX 60)
     stale=$(settle_conf SLEEP_MARK_STALE DGPU_SLEEP_MARK_STALE 60)
     poll=$(settle_conf SETTLE_SLEEP DGPU_SETTLE_SLEEP 1)
+    # Production polls at least once a second; tests may set 0.
+    if [ -z "$TESTING" ] && [ "$poll" -lt 1 ] 2>/dev/null; then poll=1; fi
     min=$(settle_min)
     start=$(settle_uptime)
     # A marker already present now belongs to the resume whose post hook has
