@@ -281,6 +281,26 @@ rm_l=$(grep -n 'remove  /usr/lib/systemd/system/liberalis-dgpu-pre-shutdown.serv
 [ -n "$dis_l" ] && [ -n "$rm_l" ] && [ "$dis_l" -lt "$rm_l" ] \
   && [ ! -e "$UR/usr/lib/systemd/system/liberalis-dgpu-pre-shutdown.service" ] \
   && ok "rollback disables pre-shutdown before removing the unit" || bad "rollback order dis=$dis_l rm=$rm_l: $(cat "$T/h2.txt")"
+[ ! -L "$UR/etc/systemd/system/multi-user.target.wants/liberalis-dgpu-pre-shutdown.service" ] \
+  && [ ! -e "$UR/etc/systemd/system/multi-user.target.wants/liberalis-dgpu-pre-shutdown.service" ] \
+  && grep -q 'PRE_SHUTDOWN_ENABLED=disabled' "$UR/var/lib/liberalis/upgrade-1.2.6.rolled-back-"*/pre-upgrade.env \
+  && ok "rollback disables pre-shutdown when it was not enabled before the upgrade" \
+  || bad "not-previously-enabled rollback: $(grep PRE_SHUTDOWN "$UR"/var/lib/liberalis/upgrade-1.2.6*/pre-upgrade.env 2>/dev/null; ls "$UR/etc/systemd/system/multi-user.target.wants" 2>/dev/null)"
+
+echo "== 9a2. pre-enabled pre-shutdown unit stays enabled across upgrade and rollback"
+mk_root "$UR" v1.2.6
+mkdir -p "$UR/usr/lib/systemd/system" "$UR/etc/systemd/system/multi-user.target.wants"
+cp "$B/usr/lib/systemd/system/liberalis-dgpu-pre-shutdown.service" "$UR/usr/lib/systemd/system/"
+ln -sfn /usr/lib/systemd/system/liberalis-dgpu-pre-shutdown.service \
+  "$UR/etc/systemd/system/multi-user.target.wants/liberalis-dgpu-pre-shutdown.service"
+UP126 >"$T/h3.txt" 2>&1 || { bad "pre-enabled upgrade exit"; tail -20 "$T/h3.txt"; }
+grep -q 'PRE_SHUTDOWN_ENABLED=enabled' "$UR/var/lib/liberalis/upgrade-1.2.6/pre-upgrade.env" \
+  && ok "upgrade saved pre-shutdown is-enabled=enabled" || bad "saved enable state: $(cat "$UR/var/lib/liberalis/upgrade-1.2.6/pre-upgrade.env" 2>/dev/null)"
+RB126 >"$T/h4.txt" 2>&1 || { bad "pre-enabled rollback exit"; tail -20 "$T/h4.txt"; }
+[ -L "$UR/etc/systemd/system/multi-user.target.wants/liberalis-dgpu-pre-shutdown.service" ] \
+  && grep -q 'systemctl enable --now liberalis-dgpu-pre-shutdown.service' "$T/h4.txt" \
+  && ok "rollback re-enables pre-shutdown when it was enabled before the upgrade" \
+  || bad "pre-enabled rollback: $(cat "$T/h4.txt")"
 
 echo "== 9b. upgrade 1.2.6 straight from V1.1 (chains through 1.2.5)"
 mk_root "$UR" v1.1

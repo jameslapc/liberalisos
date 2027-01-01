@@ -128,12 +128,22 @@ put() {  # <source file> <destination path (absolute, without ROOT)> <mode>
 
 # ---- 1. state before the first V1.2.6 run (for the rollback) -------------------
 PRE="$STATE_DIR/pre-upgrade.env"
+pre_shutdown_enabled() {
+    if [ -n "$ROOT" ]; then
+        # -L: the wants symlink may point at a unit path that is not present on the build host.
+        { [ -L "$ROOT/etc/systemd/system/multi-user.target.wants/liberalis-dgpu-pre-shutdown.service" ] \
+            || [ -e "$ROOT/etc/systemd/system/multi-user.target.wants/liberalis-dgpu-pre-shutdown.service" ]; } && echo enabled || echo disabled
+    else
+        systemctl is-enabled liberalis-dgpu-pre-shutdown.service 2>/dev/null || echo disabled
+    fi
+}
 if [ "$DRY" -eq 0 ] && [ ! -f "$PRE" ]; then
     mkdir -p "$STATE_DIR"
     {
         echo "# State before the first liberalis-upgrade-1.2.6.sh run ($TS)."
         echo "FROM=$FROM"
         echo "BACKUP=${BACKUP#"$ROOT"}"
+        echo "PRE_SHUTDOWN_ENABLED=$(pre_shutdown_enabled)"
     } >"$PRE"
     for f in /etc/os-release /usr/share/liberalis/os-release; do
         [ -e "$ROOT$f" ] && [ ! -L "$ROOT$f" ] && backup "$ROOT$f"
@@ -188,6 +198,10 @@ if has_dgpu; then
     say "  systemctl enable --now liberalis-dgpu-pre-shutdown.service"
     if live; then
         systemctl enable --now liberalis-dgpu-pre-shutdown.service >/dev/null 2>&1 || true
+    elif [ -n "$ROOT" ]; then
+        mkdir -p "$ROOT/etc/systemd/system/multi-user.target.wants"
+        ln -sfn /usr/lib/systemd/system/liberalis-dgpu-pre-shutdown.service \
+            "$ROOT/etc/systemd/system/multi-user.target.wants/liberalis-dgpu-pre-shutdown.service"
     fi
     if live && systemctl is-failed -q liberalis-dgpu-cutoff.service 2>/dev/null; then
         systemctl reset-failed liberalis-dgpu-cutoff.service 2>/dev/null || true
