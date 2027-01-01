@@ -103,7 +103,29 @@ if [ -f "$STATE_DIR/new-files.txt" ]; then
     done <"$STATE_DIR/new-files.txt"
 fi
 
-# ---- 5. housekeeping -------------------------------------------------------------------
+# ---- 5. restore the pre-upgrade enable state of the pre-shutdown unit ----------
+prev_pre=$(pre PRE_SHUTDOWN_ENABLED)
+if [ "$prev_pre" = enabled ]; then
+    say "== Pre-shutdown unit"
+    say "  systemctl enable --now liberalis-dgpu-pre-shutdown.service"; N=$((N + 1))
+    if live; then
+        systemctl enable --now liberalis-dgpu-pre-shutdown.service >/dev/null 2>&1 || true
+    elif [ -n "$ROOT" ] && [ -e "$ROOT/usr/lib/systemd/system/liberalis-dgpu-pre-shutdown.service" ]; then
+        mkdir -p "$ROOT/etc/systemd/system/multi-user.target.wants"
+        ln -sfn /usr/lib/systemd/system/liberalis-dgpu-pre-shutdown.service \
+            "$ROOT/etc/systemd/system/multi-user.target.wants/liberalis-dgpu-pre-shutdown.service"
+    fi
+else
+    say "== Pre-shutdown unit"
+    say "  systemctl disable --now liberalis-dgpu-pre-shutdown.service"; N=$((N + 1))
+    if live; then
+        systemctl disable --now liberalis-dgpu-pre-shutdown.service >/dev/null 2>&1 || true
+    elif [ -n "$ROOT" ]; then
+        rm -f "$ROOT/etc/systemd/system/multi-user.target.wants/liberalis-dgpu-pre-shutdown.service"
+    fi
+fi
+
+# ---- 6. housekeeping -------------------------------------------------------------------
 if live; then
     systemctl daemon-reload || true
     command -v restorecon >/dev/null 2>&1 && restorecon -R /etc/os-release /usr/bin /usr/libexec/liberalis /usr/lib/systemd /usr/share/applications /etc/xdg 2>/dev/null || true

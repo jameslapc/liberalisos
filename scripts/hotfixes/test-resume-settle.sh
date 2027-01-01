@@ -97,6 +97,13 @@ STEP="$T/step"
 step() { printf '#!/bin/bash\n%s\n' "$1" >"$STEP"; chmod +x "$STEP"; }
 settle() { LIBERALIS_DGPU_TEST_SETTLE_STEP="$STEP" DG resume-settle 2>&1; }
 
+echo "== settle_clock uses CLOCK_MONOTONIC and does not read /proc/uptime"
+clock_body=$(sed -n '/^settle_clock() {/,/^}/p' "$CUT")
+echo "$clock_body" | grep -q 'CLOCK_MONOTONIC' \
+  && ! echo "$clock_body" | sed 's/#.*//' | grep -q '/proc/uptime' \
+  && ok "settle_clock uses CLOCK_MONOTONIC and does not read /proc/uptime" \
+  || bad "settle_clock body: $clock_body"
+
 echo "== unit file and sleep hook"
 grep -qx 'ExecStart=/usr/libexec/liberalis/liberalis-dgpu-cutoff resume-settle' "$UNIT" \
   && grep -qx 'Type=oneshot' "$UNIT" && ! grep -q '^\[Install\]' "$UNIT" \
@@ -248,9 +255,10 @@ echo disabled >"$F/sys/class/drm/card1-eDP-1/enabled"
 out=$(LIBERALIS_DGPU_SETTLE_SOFT_MAX=2 settle)
 [ "$(ATTR)" = 1 ] && echo "$out" | grep -q 'internal panel not on yet after 2s; cutting anyway' && ok "settle: dark panel waived after SOFT_MAX" || bad "panel waive: $out"
 
-echo "== resume-settle: 8h suspend must not age the marker (CLOCK_MONOTONIC stops; wall clock jumps)"
+echo "== resume-settle: wait, new marker, 8h jump, late post hook, then a fresh wait"
 gpu_on_battery
-resumed $(( $(now) - 68400 )); mark_sleep $(( $(now) - 68400 )) 888
+resumed $(( $(now) - 100 ))
+echo disabled >"$F/sys/class/drm/card1-eDP-1/enabled"
 CLOCKF="$T/mono-clock"
 echo 1000 >"$CLOCKF"
 DATEBIN="$T/datebin"
@@ -266,13 +274,23 @@ else
 fi
 EOF
 chmod +x "$DATEBIN/date"
-# Monotonic clock advances one second per poll; the wall clock jumps 8h.
-step 'echo $((1000 + $1)) >"'"$CLOCKF"'"; if [ "$1" = 1 ]; then touch "'"$T"'/wall-jumped"; fi'
-out=$(PATH="$DATEBIN:$PATH" LIBERALIS_DGPU_TEST_CLOCK="$CLOCKF" LIBERALIS_DGPU_SETTLE_MAX=5 settle)
-[ "$(ATTR)" = 0 ] && [ -e "$F/run/sleeping" ] \
+# Poll 0: still waiting. Poll 1: new marker. Poll 2: wall clock jumps 8h.
+# Poll 3: late post hook writes a fresh resumed-at and clears the marker.
+# Poll 4+: fresh wait. No cut until that wait completes (resumed-at aged past 20s).
+step 'echo $((1000 + $1)) >"'"$CLOCKF"'"
+case "$1" in
+  1) printf "%s 888\n" "$(date +%s)" >"'"$F"'/run/sleeping" ;;
+  2) touch "'"$T"'/wall-jumped" ;;
+  3) echo $(( $(date +%s) - 1 )) >"'"$F"'/run/resumed-at"; rm -f "'"$F"'/run/sleeping"; echo enabled >"'"$F"'/sys/class/drm/card1-eDP-1/enabled" ;;
+  28) echo $(( $(date +%s) - 30 )) >"'"$F"'/run/resumed-at" ;;
+esac'
+out=$(PATH="$DATEBIN:$PATH" LIBERALIS_DGPU_TEST_CLOCK="$CLOCKF" LIBERALIS_DGPU_SETTLE_MAX=40 settle)
+[ "$(ATTR)" = 1 ] \
+  && echo "$out" | grep -q 'resume not finished yet' \
   && ! echo "$out" | grep -q 'marker is still there' \
-  && ! echo "$out" | grep -q 'cutting now' \
-  && ok "settle: 8h wall-clock jump does not stale the marker or cut" || bad "suspend clock: marker=$( [ -e "$F/run/sleeping" ] && echo present || echo gone ) $out"
+  && echo "$out" | grep -q 'resume-settle: settled after' \
+  && echo "$out" | grep -q 'resume-settle: cutting now' \
+  && ok "settle: 8h jump and late post hook wait again, then cut" || bad "full clock sequence: $out"
 rm -f "$T/wall-jumped"
 unset LIBERALIS_DGPU_TEST_CLOCK
 

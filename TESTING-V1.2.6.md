@@ -68,10 +68,17 @@ GPU back within a few seconds.
 - On AC: suspend, resume, check `nvidia-smi -L`.
 - Suspend on battery, plug in while asleep, then resume: the GPU should be
   back within about 30 s.
-- 1.2.6.4 unplug-while-asleep, then a second sleep: battery, cutoff enabled,
-  GPU on. Sleep and wake. Within about 15 s close the lid again. Leave it
-  asleep for at least 5 minutes. Wake. Expect no `marker is still there`
-  warning, a fresh ~20 s wait, then a normal cut.
+- 1.2.6.4 second-sleep test: start on battery, cutoff enabled, GPU on.
+  Sleep and wake. Within about 15 s close the lid again. Leave it asleep
+  for at least 5 minutes. Wake. Expect no `marker is still there` warning,
+  a fresh ~20 s wait, then a normal cut.
+- 1.2.6.4 unplug-while-asleep. Save open work first: the old behaviour was
+  a hard hang.
+  1. Plugged in, cutoff enabled, GPU on, suspend.
+  2. Pull the charger while asleep and wait at least 5 minutes.
+  3. Wake. Expect a normal screen, then `resume-settle: deferring cut` and
+     `settled after Ns` lines, then a normal cut about 20 s after waking.
+  4. Run this at least three times (timing race).
 
 ## 6. If Liberalis Power says "Reboot recommended"
 
@@ -168,19 +175,24 @@ reboot.
 
 ## 12. Shutdown and boot on battery after a cut (sixth review)
 
-1. On battery, let the cut finish (`liberalis-dgpu-cutoff status` shows
+1. Before the test, `systemctl is-active liberalis-dgpu-pre-shutdown.service`
+   must say `active`. If it does not, stop.
+2. On battery, let the cut finish (`liberalis-dgpu-cutoff status` shows
    `dgpu_disable=1`), then shut down with the charger unplugged.
-2. Boot on battery. Expect the GPU to stay off (the cut runs again after the
+3. Boot on battery. Expect the GPU to stay off (the cut runs again after the
    desktop is up) and no "Reboot recommended":
 
    ```bash
-   journalctl -b -1 -t liberalis-dgpu-cutoff | grep -E "dgpu_disable=0|root port|fallback"
+   journalctl -b -1 -t liberalis-dgpu-cutoff -o short-precise
    liberalis-dgpu-cutoff status | grep -E "dgpu_disable|reboot"
    ```
 
-   The previous boot's shutdown lines should show `dgpu_disable=0` with no
-   "waking root port" line (the port is not woken at shutdown).
-3. Plug in, or shut down and boot on AC. Expect the GPU to be back:
+   The previous boot's shutdown lines should show, in order,
+   `pre-shutdown: persisting dgpu_disable=0 with wake`, the
+   `waking root port` line, then `pre-shutdown: dgpu_disable=0`. There
+   should be no later `writing dgpu_disable=0` from the late shutdown step.
+   The write takes about 7 s, not about 20 s, and nothing says `Timed out`.
+4. Plug in, or shut down and boot on AC. Expect the GPU to be back:
 
    ```bash
    ls /proc/driver/nvidia/gpus/                      # one 0000:64:00.0 directory
