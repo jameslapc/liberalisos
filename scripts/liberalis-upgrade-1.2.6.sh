@@ -242,7 +242,7 @@ if [ "$DRY" -eq 1 ]; then
 elif [ $((NEW + CHANGED)) -gt 0 ]; then
     say "Backups of replaced files: ${BACKUP#"$ROOT"} (undo: sudo ./scripts/liberalis-rollback-1.2.6.sh)"
     say "Next: close and reopen Liberalis Power, then follow TESTING-V1.2.6.md (unplug, measure, plug in, suspend)."
-    say "No reboot is required."
+    say "No reboot is required. Log out and back in for the 60 Hz and brightness fixes (session hook)."
 else
     say "Nothing to do: this system already has V1.2.6."
 fi
