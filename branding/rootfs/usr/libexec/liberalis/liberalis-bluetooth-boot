@@ -1,0 +1,102 @@
+#!/bin/bash
+# liberalis-bluetooth-boot: whether Bluetooth is switched on at boot
+# (Liberalis V1.2, "Turn on Bluetooth at boot" in Liberalis Welcome).
+#
+#   liberalis-bluetooth-boot status      prints on | off
+#   liberalis-bluetooth-boot on|off      (root)
+#   liberalis-bluetooth-boot default     (root) set "off" only if never chosen
+#
+# Uses the normal mechanisms, nothing custom at runtime:
+#   /etc/bluetooth/main.conf  [Policy] AutoEnable=true|false  (BlueZ powers
+#       adapters on at startup or not; BlueZ's own default is true)
+#   /etc/xdg/bluedevilglobalrc [General] launchState=enable|disable  (KDE's
+#       Bluetooth daemon at login; system-wide default for every user. "disable"
+#       powers adapters off and soft-blocks the radio until you switch it on in
+#       the tray. A user's own choice in System Settings > Bluetooth wins.)
+#   /etc/liberalis/bluetooth-boot  on|off  (what Liberalis Welcome shows)
+# Liberalis Welcome also writes the same launchState into the user's own
+# ~/.config/bluedevilglobalrc, so an earlier per-user choice cannot override it.
+set -euo pipefail
+export LC_ALL=C
+ETC=${LIBERALIS_BT_ETC:-/etc}
+MAIN="$ETC/bluetooth/main.conf"
+XDG="$ETC/xdg/bluedevilglobalrc"
+STATE="$ETC/liberalis/bluetooth-boot"
+
+# ini_set FILE SECTION KEY VALUE: set KEY in [SECTION], replacing the first
+# (possibly commented "#KEY=") line there and dropping later live duplicates;
+# adds the section/key if missing. Everything else is kept byte for byte.
+ini_set() {
+    local file=$1 sec=$2 key=$3 val=$4 tmp
+    mkdir -p "$(dirname "$file")"
+    [ -f "$file" ] || : >"$file"
+    tmp=$(mktemp "$file.XXXXXX")
+    awk -v sec="[$sec]" -v key="$key" -v val="$val" '
+        function flush_missing() { if (insec && !done) { print key "=" val; done = 1 } }
+        {
+            line = $0
+            trimmed = line; gsub(/^[ \t]+|[ \t]+$/, "", trimmed)
+            if (trimmed ~ /^\[.*\]$/) {
+                flush_missing()
+                insec = (trimmed == sec); if (insec) seen = 1
+                print line; next
+            }
+            if (insec) {
+                probe = trimmed; sub(/^#[ \t]*/, "", probe)
+                if (probe ~ ("^" key "[ \t]*=")) {
+                    if (!done) { print key "=" val; done = 1; next }
+                    if (trimmed !~ /^#/) next
+                }
+            }
+            print line
+        }
+        END {
+            flush_missing()
+            if (!seen) { if (NR > 0) print ""; print sec; print key "=" val }
+        }' "$file" >"$tmp"
+    chmod --reference="$file" "$tmp" 2>/dev/null || chmod 0644 "$tmp"
+    mv -f "$tmp" "$file"
+    command -v restorecon >/dev/null 2>&1 && [ -z "${LIBERALIS_BT_ETC:-}" ] && restorecon "$file" 2>/dev/null || true
+}
+
+status() {
+    if [ -r "$STATE" ]; then
+        case "$(head -n 1 "$STATE")" in on) echo on; return ;; off) echo off; return ;; esac
+    fi
+    # Not chosen yet: follow BlueZ (AutoEnable defaults to true).
+    if [ -r "$MAIN" ] && awk '
+        /^[ \t]*\[/ { insec = ($0 ~ /^[ \t]*\[Policy\]/) }
+        insec && /^[ \t]*AutoEnable[ \t]*=[ \t]*false/ { f = 1 }
+        END { exit !f }' "$MAIN"; then
+        echo off
+    else
+        echo on
+    fi
+}
+
+set_state() {  # on|off
+    local auto launch
+    if [ "$1" = on ]; then auto=true; launch=enable; else auto=false; launch=disable; fi
+    ini_set "$MAIN" Policy AutoEnable "$auto"
+    ini_set "$XDG" General launchState "$launch"
+    mkdir -p "$(dirname "$STATE")"
+    printf '%s\n' "$1" >"$STATE"
+    echo "Bluetooth at boot: $1 (AutoEnable=$auto, KDE launchState=$launch)"
+}
+
+case "${1:-status}" in
+    status) status ;;
+    on|off)
+        [ -n "${LIBERALIS_BT_ETC:-}" ] || [ "$(id -u)" -eq 0 ] || { echo "run as root" >&2; exit 1; }
+        set_state "$1"
+        ;;
+    default)
+        [ -n "${LIBERALIS_BT_ETC:-}" ] || [ "$(id -u)" -eq 0 ] || { echo "run as root" >&2; exit 1; }
+        if [ -r "$STATE" ]; then
+            echo "Bluetooth at boot already chosen: $(status)"
+        else
+            set_state off
+        fi
+        ;;
+    *) echo "usage: $0 status | on | off | default" >&2; exit 2 ;;
+esac

@@ -1,0 +1,117 @@
+#!/bin/bash
+# Snapshot the real (AMD) panel backlight when the phantom NVIDIA
+# backlight appears, then restore it if the value later dropped.
+# Never touches PCI, nvidia modules, dgpu_disable, or the cutoff path.
+set -euo pipefail
+
+WAIT_SEC=${LIBERALIS_BACKLIGHT_GUARD_WAIT_SEC:-10}
+RETRY_SEC=${LIBERALIS_BACKLIGHT_GUARD_RETRY_SEC:-10}
+RUNTIME=${LIBERALIS_BACKLIGHT_RUNTIME:-/run/liberalis}
+SYSFS=${LIBERALIS_BACKLIGHT_SYSFS:-/sys}
+SAVE="$RUNTIME/amdgpu-backlight.saved"
+LOCK="$RUNTIME/amdgpu-backlight.lock"
+
+log() { printf 'liberalis-backlight-guard: %s\n' "$*" >&2; }
+
+is_int() { case "$1" in ''|*[!0-9]*) return 1 ;; *) return 0 ;; esac; }
+
+read_int() {
+    local v
+    v=$(tr -cd '0-9' <"$1" 2>/dev/null || true)
+    is_int "$v" || return 1
+    printf '%s\n' "$v"
+}
+
+find_panel() {
+    local d name typ devpath enabled best=""
+    [ -d "$SYSFS/class/backlight" ] || return 1
+    for d in "$SYSFS/class/backlight/"*; do
+        [ -e "$d/brightness" ] && [ -e "$d/max_brightness" ] || continue
+        name=${d##*/}
+        case "$name" in
+            nvidia_*|acpi_video*|nvidia_wmi*) continue ;;
+        esac
+        typ=$(tr -d '\n' <"$d/type" 2>/dev/null || true)
+        devpath=$(readlink -f "$d/device" 2>/dev/null || true)
+        # G14 panel: amdgpu_bl* under an eDP connector.
+        if [ "$typ" = raw ] && { [[ "$devpath" == *-eDP-* ]] || [[ "$name" == amdgpu_bl* ]]; }; then
+            if [ -r "$d/device/enabled" ]; then
+                enabled=$(tr -d '\n' <"$d/device/enabled" 2>/dev/null || true)
+                if [ "$enabled" = enabled ]; then
+                    printf '%s\n' "$d"
+                    return 0
+                fi
+            fi
+            [ -n "$best" ] || best=$d
+        fi
+    done
+    [ -n "$best" ] || return 1
+    printf '%s\n' "$best"
+}
+
+write_brightness() {
+    local path=$1 val=$2 max cur
+    max=$(read_int "$path/max_brightness") || return 1
+    is_int "$val" || return 1
+    [ "$val" -gt 0 ] || return 1
+    [ "$val" -le "$max" ] || val=$max
+    cur=$(read_int "$path/brightness") || return 1
+    [ "$cur" -eq "$val" ] && return 0
+    printf '%s\n' "$val" >"$path/brightness"
+}
+
+snapshot() {
+    local panel val max
+    panel=$(find_panel) || { log "no AMD panel backlight found; nothing to snapshot"; return 1; }
+    val=$(read_int "$panel/brightness") || return 1
+    max=$(read_int "$panel/max_brightness") || max=?
+    if [ "$val" -le 0 ]; then
+        log "refusing to snapshot brightness $val on ${panel##*/}"
+        return 1
+    fi
+    mkdir -p "$RUNTIME"
+    printf '%s\n' "$val" >"$SAVE"
+    log "snapshot ${panel##*/}=$val (max $max)"
+}
+
+restore_if_dropped() {
+    local panel saved cur
+    [ -f "$SAVE" ] || { log "no snapshot; skip restore"; return 0; }
+    saved=$(read_int "$SAVE") || return 0
+    [ "$saved" -gt 0 ] || return 0
+    panel=$(find_panel) || { log "panel disappeared; skip restore"; return 0; }
+    cur=$(read_int "$panel/brightness") || return 0
+    if [ "$cur" -lt "$saved" ]; then
+        log "brightness dropped to $cur; restoring $saved on ${panel##*/}"
+        write_brightness "$panel" "$saved"
+    else
+        log "no drop (${panel##*/}=$cur, saved=$saved); leave it"
+    fi
+}
+
+case "${1:-}" in
+    --snapshot-only) snapshot; exit $? ;;
+    --restore-only)  restore_if_dropped; exit $? ;;
+    -h|--help)
+        printf '%s\n' "usage: liberalis-backlight-guard [--snapshot-only|--restore-only]"
+        exit 0
+        ;;
+    '' ) ;;
+    *)
+        printf 'unknown option: %s\n' "$1" >&2
+        exit 2
+        ;;
+esac
+
+mkdir -p "$RUNTIME"
+exec 9>"$LOCK"
+flock 9
+snapshot || exit 0
+if is_int "$WAIT_SEC" && [ "$WAIT_SEC" -gt 0 ]; then
+    sleep "$WAIT_SEC"
+fi
+restore_if_dropped
+if is_int "$RETRY_SEC" && [ "$RETRY_SEC" -gt 0 ]; then
+    sleep "$RETRY_SEC"
+    restore_if_dropped
+fi

@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE wallpapers SYSTEM "gnome-wp-list.dtd">
+<wallpapers>
+  <wallpaper deleted="false">
+    <name>Liberalis Dark</name>
+    <filename>/usr/share/backgrounds/liberalis/liberalis-dark-3840x2160.png</filename>
+    <filename-dark>/usr/share/backgrounds/liberalis/liberalis-dark-3840x2160.png</filename-dark>
+    <options>zoom</options>
+    <shade_type>solid</shade_type>
+    <pcolor>#151515</pcolor>
+    <scolor>#151515</scolor>
+  </wallpaper>
+  <wallpaper deleted="false">
+    <name>Liberalis Minimal</name>
+    <filename>/usr/share/wallpapers/Liberalis-Minimal/contents/images/3840x2160.jpg</filename>
+    <options>zoom</options>
+  </wallpaper>
+  <wallpaper deleted="false">
+    <name>Liberalis Slash</name>
+    <filename>/usr/share/wallpapers/Liberalis-Slash/contents/images/3840x2160.jpg</filename>
+    <options>zoom</options>
+  </wallpaper>
+  <wallpaper deleted="false">
+    <name>Liberalis Gradient Field</name>
+    <filename>/usr/share/wallpapers/Liberalis-GradientField/contents/images/3840x2160.jpg</filename>
+    <options>zoom</options>
+  </wallpaper>
+  <wallpaper deleted="false">
+    <name>Liberalis Wind</name>
+    <filename>/usr/share/wallpapers/Liberalis-Wind/contents/images/3840x2160.jpg</filename>
+    <options>zoom</options>
+  </wallpaper>
+  <wallpaper deleted="false">
+    <name>Liberalis OLED Geometric</name>
+    <filename>/usr/share/wallpapers/Liberalis-OLEDGeometric/contents/images/3840x2160.jpg</filename>
+    <options>zoom</options>
+  </wallpaper>
+</wallpapers>

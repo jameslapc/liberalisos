@@ -1,0 +1,21 @@
+<image>
+	<!--
+	  Terra (Fyra Labs): https://terra.fyralabs.com/
+	  asus-linux.org's Fedora guide now points to Terra; the old
+	  lukenukem/asus-linux COPR is unmaintained.
+	  Upstream for asusctl / cardwire / xonedo / ScopeBuddy / gamescope-session /
+	  plasma-applet-tdp-control is the Open Gaming Collective (OGC):
+	  https://github.com/OpenGamingCollective. Terra packages OGC's releases.
+
+	  Signing key: keys/RPM-GPG-KEY-terra45, fetched from
+	  https://repos.fyralabs.com/terra45/key.asc on 2026-11-14
+	  (ed25519, fingerprint C2AC 0212 4AF1 14F0 8659 2E3C 8DDE 7D14 C1C2 3D8C).
+	  Cross-check it against Terra's docs before trusting it.
+	  The installed system gets Terra's own repo file and key from terra-release.
+	-->
+	<repository type="rpm-md" alias="terra" profiles="Liberalis-ASUS">
+		<source path="https://repos.fyralabs.com/terra$releasever">
+			<signing key="this://keys/RPM-GPG-KEY-terra45"/>
+		</source>
+	</repository>
+</image>

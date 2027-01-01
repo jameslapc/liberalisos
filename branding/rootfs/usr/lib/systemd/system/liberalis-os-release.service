@@ -1,0 +1,10 @@
+[Unit]
+Description=Keep LiberalisOS identity in /etc/os-release
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/liberalis/liberalis-fix-os-release
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,12 @@
+{
+  "KPlugin": {
+    "Id": "Liberalis-Slash",
+    "Name": "Liberalis Slash",
+    "Authors": [
+      {
+        "Name": "LiberalisOS project"
+      }
+    ],
+    "License": "GPL-3.0-or-later"
+  }
+}

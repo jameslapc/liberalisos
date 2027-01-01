@@ -1,0 +1,9 @@
+# Liberalis: lock screen wallpaper for every user who hasn't picked one.
+# /etc/xdg comes before kde-settings' profile in XDG_CONFIG_DIRS, so this wins
+# over its Fedora path (liberalis-apply-branding also rewrites that file).
+[Greeter]
+WallpaperPlugin=org.kde.image
+
+[Greeter][Wallpaper][org.kde.image][General]
+Image=file:///usr/share/wallpapers/Liberalis/
+PreviewImage=file:///usr/share/wallpapers/Liberalis/

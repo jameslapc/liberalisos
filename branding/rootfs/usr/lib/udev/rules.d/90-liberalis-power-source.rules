@@ -1,0 +1,4 @@
+# Liberalis V1.2: re-apply the battery/AC power settings when the charger is
+# plugged in or unplugged (ACPI "Mains" adapter or a USB-C charger).
+# The service is a short oneshot; --no-block keeps udev from waiting on it.
+SUBSYSTEM=="power_supply", ACTION=="change", ATTR{type}=="Mains|USB", RUN+="/usr/bin/systemctl --no-block start liberalis-power-source.service"

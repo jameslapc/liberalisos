@@ -1,0 +1,25 @@
+[Unit]
+Description=Disable the Fedora Flatpak remotes so Discover shows Flathub only (Liberalis, first boot only)
+Documentation=https://docs.flatpak.org/en/latest/flatpak-command-reference.html#flatpak-remote-modify
+# Runs once, right after Fedora's flatpak-add-fedora-repos.service has added
+# the "fedora" (enabled) and "fedora-testing" (disabled) OCI remotes. The
+# remotes are disabled, not deleted, so nothing is lost; turn one back on with
+#   sudo flatpak remote-modify --system --enable fedora
+# and it stays on, because the marker below stops this unit from running again.
+ConditionPathExists=!/var/lib/flatpak/.liberalis-fedora-remote-disabled
+ConditionPathExists=/usr/bin/flatpak
+After=flatpak-add-fedora-repos.service liberalis-flathub.service
+Wants=flatpak-add-fedora-repos.service
+Before=flatpak-system-helper.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# Idempotent: --disable on an already disabled remote is a no-op; the
+# remote-info guard skips remotes that do not exist (e.g. deleted by hand).
+ExecStart=/bin/sh -c 'for r in fedora fedora-testing; do if /usr/bin/flatpak remotes --system --show-disabled --columns=name | grep -qx "$$r"; then /usr/bin/flatpak remote-modify --system --disable "$$r" || exit 1; fi; done'
+ExecStartPost=/usr/bin/mkdir -p /var/lib/flatpak
+ExecStartPost=/usr/bin/touch /var/lib/flatpak/.liberalis-fedora-remote-disabled
+
+[Install]
+WantedBy=multi-user.target

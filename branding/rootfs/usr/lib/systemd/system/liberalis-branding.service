@@ -1,0 +1,12 @@
+[Unit]
+Description=Re-apply LiberalisOS branding over Fedora-owned files
+After=local-fs.target
+# Before the login screen and first-boot setup read the files it fixes
+Before=display-manager.service plasmalogin.service plasma-setup.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/liberalis/liberalis-apply-branding --boot
+
+[Install]
+WantedBy=multi-user.target

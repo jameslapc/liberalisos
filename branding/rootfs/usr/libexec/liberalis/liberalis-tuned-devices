@@ -1,0 +1,119 @@
+#!/bin/bash
+# liberalis-tuned-devices: device tweaks for the Liberalis TuneD profiles
+# (called from /usr/lib/tuned/profiles/liberalis-*/script.sh by TuneD, as root).
+#
+#   liberalis-tuned-devices battery start   Wi-Fi power save on; USB
+#                                           autosuspend for non-input devices
+#   liberalis-tuned-devices battery stop    undo both
+#   liberalis-tuned-devices ac start        Wi-Fi power save off
+#   liberalis-tuned-devices ac stop         nothing
+#   liberalis-tuned-devices usb-list        show what battery start would do
+#
+# USB rule: a device with any HID interface (class 03: keyboards, mice,
+# touchpads, the internal ITE 8910 / ASUS N-KEY keyboard) or made by ITE
+# (048d) is forced to power/control=on, so input never lags. Audio (01) and
+# wireless/Bluetooth (e0) devices are left exactly as they are (audio stays
+# as is; Bluetooth autosuspend would make Bluetooth mice lag). Hubs and
+# everything else (webcam, fingerprint reader, card reader...) go to auto.
+# Devices plugged in later keep the kernel default until the next switch.
+# Audio codec power_save is never touched.
+set -u
+export LC_ALL=C
+SYS=${LIBERALIS_POWER_SYSFS:-/sys}
+# /run/tuned is TuneD's own runtime dir (writable for it under SELinux).
+STATE=${LIBERALIS_TUNED_STATE:-/run/tuned/liberalis-usb-auto}
+IW=${LIBERALIS_IW:-iw}
+
+wifi_powersave() {  # on|off
+    local ifc
+    command -v "$IW" >/dev/null 2>&1 || return 0
+    for ifc in $("$IW" dev 2>/dev/null | awk '$1 == "Interface" { print $2 }'); do
+        "$IW" dev "$ifc" set power_save "$1" >/dev/null 2>&1 || true
+    done
+}
+
+usb_kind() {  # <device dir> -> input | keep | auto
+    local d=$1 name intf cls vendor
+    name=${d##*/}
+    vendor=$(cat "$d/idVendor" 2>/dev/null || true)
+    [ "$vendor" = 048d ] && { echo input; return; }
+    for intf in "$d/$name":*; do
+        [ -r "$intf/bInterfaceClass" ] || continue
+        cls=$(cat "$intf/bInterfaceClass")
+        case "$cls" in
+            03) echo input; return ;;
+        esac
+    done
+    for intf in "$d/$name":*; do
+        [ -r "$intf/bInterfaceClass" ] || continue
+        cls=$(cat "$intf/bInterfaceClass")
+        case "$cls" in
+            01|e0) echo keep; return ;;
+        esac
+    done
+    case "$(cat "$d/bDeviceClass" 2>/dev/null)" in
+        e0) echo keep; return ;;
+    esac
+    echo auto
+}
+
+usb_devices() {
+    local d
+    for d in "$SYS"/bus/usb/devices/*; do
+        case "${d##*/}" in
+            *:*|usb*) continue ;;   # interfaces and root hubs (kernel default)
+        esac
+        [ -e "$d/power/control" ] || continue
+        printf '%s\n' "$d"
+    done
+}
+
+usb_battery() {
+    local d kind cur
+    mkdir -p "$(dirname "$STATE")" 2>/dev/null || true
+    : >"$STATE" 2>/dev/null || true
+    while IFS= read -r d; do
+        kind=$(usb_kind "$d")
+        cur=$(cat "$d/power/control" 2>/dev/null)
+        case "$kind" in
+            input)
+                [ "$cur" = on ] || echo on >"$d/power/control" 2>/dev/null || true
+                ;;
+            auto)
+                if [ "$cur" != auto ]; then
+                    echo auto >"$d/power/control" 2>/dev/null && printf '%s\n' "${d##*/}" >>"$STATE"
+                fi
+                ;;
+        esac
+    done < <(usb_devices)
+}
+
+usb_restore() {
+    local name
+    [ -r "$STATE" ] || return 0
+    while IFS= read -r name; do
+        [ -n "$name" ] || continue
+        [ -e "$SYS/bus/usb/devices/$name/power/control" ] || continue
+        echo on >"$SYS/bus/usb/devices/$name/power/control" 2>/dev/null || true
+    done <"$STATE"
+    rm -f "$STATE"
+}
+
+usb_list() {
+    local d
+    while IFS= read -r d; do
+        printf '%-8s %s:%s  now=%s  %s\n' "$(usb_kind "$d")" \
+            "$(cat "$d/idVendor" 2>/dev/null)" "$(cat "$d/idProduct" 2>/dev/null)" \
+            "$(cat "$d/power/control" 2>/dev/null)" "$(cat "$d/product" 2>/dev/null || echo "${d##*/}")"
+    done < <(usb_devices)
+}
+
+case "${1:-}:${2:-}" in
+    battery:start) wifi_powersave on; usb_battery ;;
+    battery:stop)  wifi_powersave off; usb_restore ;;
+    ac:start)      wifi_powersave off ;;
+    ac:stop)       : ;;
+    usb-list:*)    usb_list ;;
+    *) echo "usage: $0 battery|ac start|stop | usb-list" >&2; exit 2 ;;
+esac
+exit 0

@@ -1,0 +1,11 @@
+[Unit]
+Description=Liberalis: after the session is up, finish the dGPU cutoff watch, apply, and re-apply battery TDP
+Documentation=file:///usr/share/doc/liberalis-release/TESTING-V1.2.4.md
+After=asusd.service
+# Skip on a VM or any machine without the ASUS dGPU firmware switch
+# (no errors, no failed units). The files stay installed.
+ConditionPathExists=/sys/class/firmware-attributes/asus-armoury/attributes/dgpu_disable
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/liberalis/liberalis-dgpu-cutoff session-up

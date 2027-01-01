@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Liberalis Welcome
+Comment=First-login optional setup for LiberalisOS
+Exec=/usr/bin/liberalis-welcome --autostart
+Icon=liberalis-logo
+Terminal=false
+NoDisplay=true
+X-GNOME-Autostart-enabled=true
+X-KDE-autostart-phase=2
+X-KDE-autostart-after=panel

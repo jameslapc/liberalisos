@@ -1,0 +1,279 @@
+#!/bin/bash
+# liberalis-power: Liberalis V1.2.4 battery settings, status and switches.
+# The same settings with buttons: the Liberalis Power app (liberalis-power-gui).
+#
+#   liberalis-power status            everything in one screen (no sudo needed)
+#   sudo liberalis-power apply        re-apply the battery/AC settings now
+#   liberalis-power tdp status        battery TDP limit kept by asusd
+#   sudo liberalis-power tdp on|off   PL1 18 W / PL2 25 W / PL3 35 W on battery
+#   liberalis-power baloo on|off      pause KDE file indexing on battery (default on)
+#   liberalis-power refresh on|off    60 Hz on battery, max on AC (default off)
+#   liberalis-power usb               which USB devices may autosuspend on battery
+#   liberalis-power dgpu-cutoff status
+#   sudo liberalis-power dgpu-cutoff on|off   power the NVIDIA GPU fully off on battery
+#                                     (default off; back on when plugged in)
+#   sudo liberalis-power dgpu-restore force the NVIDIA GPU back on (dgpu_disable=0 +
+#                                     PCI rescan); if it stays missing, reboot plugged in
+#   liberalis-power desktop-radeon status
+#   sudo liberalis-power desktop-radeon on|off  run the KDE desktop on the Radeon iGPU only
+#                                     (default off; from the next login; monitors on
+#                                     NVIDIA-wired ports stay dark while on)
+#   Logs: journalctl -t liberalis-dgpu-cutoff -t liberalis-desktop-gpu -t liberalis-power-source
+#
+# How V1.2 splits the work (TuneD + asusd hybrid, ASUS laptops with asusctl):
+#   asusd: platform profile (Quiet on battery, Performance on AC), CPU EPP,
+#          fans, battery TDP. TuneD: device power saving (liberalis-battery /
+#          liberalis-ac profiles). liberalis-power-source: picks the TuneD
+#          profile and turns CPU boost off on battery.
+set -uo pipefail
+export LC_ALL=C
+LIB=${LIBERALIS_POWER_LIB:-/usr/libexec/liberalis/liberalis-power-lib.sh}
+# shellcheck source-path=SCRIPTDIR/../libexec/liberalis source=liberalis-power-lib.sh
+. "$LIB"
+LIBEXEC=${LIBERALIS_POWER_LIBEXEC:-/usr/libexec/liberalis}
+SESSION_CONF="${XDG_CONFIG_HOME:-$HOME/.config}/liberalis/power-session.conf"
+
+need_root() {
+    [ "$(id -u)" -eq 0 ] || { echo "Run with sudo: sudo liberalis-power $*" >&2; exit 1; }
+}
+
+session_set() {  # KEY VALUE
+    local key=$1 val=$2 tmp
+    if [ "$(id -u)" -eq 0 ] && [ -n "${SUDO_USER:-}" ]; then
+        echo "Run this one without sudo (it is a per-user setting)." >&2; exit 1
+    fi
+    mkdir -p "$(dirname "$SESSION_CONF")"
+    tmp=$(mktemp "$SESSION_CONF.XXXXXX")
+    { [ -f "$SESSION_CONF" ] && grep -v "^$key=" "$SESSION_CONF"; printf '%s=%s\n' "$key" "$val"; } >"$tmp"
+    mv -f "$tmp" "$SESSION_CONF"
+    systemctl --user try-restart liberalis-power-session.service >/dev/null 2>&1 || true
+}
+
+row() { printf '  %-28s %s\n' "$1" "$2"; }
+
+
+# Hotfixes folded into this image (/usr/lib/liberalis/included-hotfixes) and
+# laptop-installed stamps under /var/lib/liberalis/hotfix-*/applied (V1.2.6.1+).
+# Test hooks: LIBERALIS_HOTFIX_ROOT, LIBERALIS_INCLUDED_HOTFIXES.
+lp_hotfixes() {
+    local root=${LIBERALIS_HOTFIX_ROOT:-/var/lib/liberalis}
+    local included=${LIBERALIS_INCLUDED_HOTFIXES:-/usr/lib/liberalis/included-hotfixes}
+    local d name prefix names=() seen=" "
+    if [ -f "$included" ]; then
+        while IFS= read -r name || [ -n "$name" ]; do
+            name=$(printf '%s' "$name" | LC_ALL=C tr -cd "A-Za-z0-9._-")
+            [ -n "$name" ] || continue
+            prefix=${name%%-*}
+            case "$seen" in *" $prefix "*) continue ;; esac
+            names+=("$name"); seen="$seen$prefix "
+        done <"$included"
+    fi
+    shopt -s nullglob
+    for d in "$root"/hotfix-*/applied; do
+        [ -f "$d" ] || continue
+        name=$(LC_ALL=C tr -cd "A-Za-z0-9._-" <"$d" | head -c 80)
+        [ -n "$name" ] || name=$(basename "$(dirname "$d")")
+        prefix=${name%%-*}
+        case "$seen" in *" $prefix "*) continue ;; esac
+        names+=("$name"); seen="$seen$prefix "
+    done
+    shopt -u nullglob
+    if [ ${#names[@]} -eq 0 ]; then
+        printf none
+        return
+    fi
+    (IFS=,; printf "%s" "${names[*]}")
+}
+
+status() {
+    local src mgr prof n_auto=0 n_on=0 f v ifc ps bt
+    src=$(lp_source); mgr=$(lp_power_manager)
+    echo "Liberalis power status"
+    if lp_has_battery; then
+        row "Power source" "$src"
+        if command -v upower >/dev/null 2>&1; then
+            v=$(upower -i "$(upower -e 2>/dev/null | grep -i bat | head -n 1)" 2>/dev/null | awk -F: '/energy-rate/ {gsub(/^ +/, "", $2); print $2}')
+            [ -n "$v" ] && row "Battery draw (energy-rate)" "$v$([ "$src" = ac ] && echo '  (unplug for a real number)')"
+        fi
+    else
+        row "Power source" "not applicable (no battery on this machine)"
+        row "Battery draw (energy-rate)" "not applicable (no battery)"
+    fi
+    row "Power profile manager" "$mgr$([ "$mgr" = asusctl ] && echo '  (TuneD + asusd hybrid)')"
+    if command -v asusctl >/dev/null 2>&1; then
+        v=$(asusctl profile get 2>/dev/null | tr '\n' ' ' | sed 's/  */ /g')
+        [ -n "$v" ] && row "asusd profile" "$v"
+    fi
+    if command -v systemctl >/dev/null 2>&1; then
+        row "tuned.service" "$(systemctl is-active tuned.service 2>/dev/null) / $(systemctl is-enabled tuned.service 2>/dev/null)"
+        row "tuned-ppd / ppd" "$(systemctl is-enabled tuned-ppd.service 2>/dev/null || echo absent) / $(systemctl is-enabled power-profiles-daemon.service 2>/dev/null || echo absent)"
+    fi
+    prof=$(tuned-adm active 2>/dev/null | sed -n 's/^Current active profile: //p')
+    [ -n "$prof" ] || prof=$(cat /etc/tuned/active_profile 2>/dev/null || echo '?')
+    row "TuneD profile" "$prof"
+    row "CPU boost" "$(lp_boost_get)  (1 = on, 0 = capped)"
+    row "CPU EPP (asusd)" "$(cat "$LP_SYS/devices/system/cpu/cpu0/cpufreq/energy_performance_preference" 2>/dev/null || echo n/a)"
+    for f in "$LP_SYS"/bus/pci/devices/*/power/control; do
+        [ -r "$f" ] || continue
+        case "$(cat "$f")" in auto) n_auto=$((n_auto + 1)) ;; on) n_on=$((n_on + 1)) ;; esac
+    done
+    row "PCI runtime PM" "$n_auto auto, $n_on on"
+    row "NMI watchdog" "$(cat /proc/sys/kernel/nmi_watchdog 2>/dev/null || echo "?")  (0 = off)"
+    row "dirty_writeback_centisecs" "$(cat /proc/sys/vm/dirty_writeback_centisecs 2>/dev/null || echo '?')"
+    if command -v iw >/dev/null 2>&1; then
+        for ifc in $(iw dev 2>/dev/null | awk '$1 == "Interface" { print $2 }'); do
+            ps=$(iw dev "$ifc" get power_save 2>/dev/null | sed 's/.*: //')
+            row "Wi-Fi power save ($ifc)" "${ps:-?}"
+        done
+    fi
+    row "Input devices (USB)" "$("$LIBEXEC/liberalis-tuned-devices" usb-list 2>/dev/null | awk '$1 == "input" { n++; if ($3 != "now=on") bad++ } END { printf "%d kept awake%s", n, (bad ? ", " bad " NOT on" : "") }')"
+    row "stratisd" "$(systemctl is-enabled stratisd.service 2>/dev/null || echo absent) / $(systemctl is-active stratisd.service 2>/dev/null || true)"
+    bt=$(cat /etc/liberalis/bluetooth-boot 2>/dev/null || echo unset)
+    row "Bluetooth at boot" "$bt"
+    row "Baloo pause on battery" "$([ "$(lp_conf_get PAUSE_BALOO 1 "$SESSION_CONF")" = 1 ] && echo on || echo off)"
+    row "60 Hz on battery" "$([ "$(lp_conf_get SWITCH_REFRESH 0 "$SESSION_CONF")" = 1 ] && echo on || echo 'off (opt-in: liberalis-power refresh on)')"
+    row "hotfixes" "$(lp_hotfixes)"
+    if [ -x "$LIBEXEC/liberalis-dgpu-cutoff" ]; then
+        local dg
+        dg=$("$LIBEXEC/liberalis-dgpu-cutoff" status 2>/dev/null)
+        dgv() { printf '%s\n' "$dg" | sed -n "s/^$1=//p"; }
+        if [ "$(dgv applicable)" = no ]; then
+            row "dGPU battery cutoff" "$(dgv applicable_reason)"
+            # Skip NVIDIA/Cardwire detail: those parts are not applicable here.
+            dg=""
+        else
+        row "dGPU battery cutoff" "$(dgv cutoff)$([ "$(dgv cutoff)" = off ] && [ "$(dgv cutoff_autodisabled)" != yes ] && echo '  (opt-in: sudo liberalis-power dgpu-cutoff on)')"
+        if [ "$(dgv cutoff_autodisabled)" = yes ]; then
+            row "dGPU cutoff safety net" "automatically off after two boots that did not finish the cutoff after login"
+            row "" "$(dgv cutoff_autodisabled_detail)"
+            row "" "Turn it back on with: sudo liberalis-power dgpu-cutoff on"
+        fi
+        row "dgpu_disable" "$(dgv dgpu_disable)  (1 = NVIDIA GPU powered off)"
+        case "$(dgv dgpu_rail)" in
+            off) row "dGPU power rail" "off ($(dgv dgpu_rail_resource))" ;;
+            on)  if [ "$(dgv dgpu_disable)" = 1 ]; then
+                     row "dGPU power rail" "ON although dgpu_disable=1: the cut is not saving power"
+                 else
+                     row "dGPU power rail" "on"
+                 fi ;;
+        esac
+        if [ "$(dgv reboot_recommended)" = yes ]; then
+            row "REBOOT RECOMMENDED" "$(dgv reboot_recommended_detail)"
+            row "" "Reboot while plugged in; the NVIDIA GPU comes back at boot."
+        fi
+        if [ "$(dgv nvidia_on_pci)" = yes ]; then
+            row "NVIDIA GPU on PCI" "yes"
+        elif [ "$(dgv dgpu_disable)" = 1 ]; then
+            row "NVIDIA GPU on PCI" "no"
+            [ "$(dgv set_by_liberalis)" = yes ] && [ "$(dgv stuck_half_state)" != yes ] && row "" "switched off by Liberalis; plugging in brings it back"
+        elif [ "$(dgv gpu_restore)" = failed ]; then
+            row "NVIDIA GPU on PCI" "no / restore failed"
+            row "" "dgpu_disable is 0 but the GPU is not on the PCI bus. Try: sudo liberalis-power dgpu-restore (or reboot plugged in)"
+        elif [ "$(dgv gpu_restore)" = reboot ]; then
+            row "NVIDIA GPU on PCI" "no / comes back at the next reboot"
+        elif [ "$(dgv gpu_restore)" = pending ]; then
+            row "NVIDIA GPU on PCI" "no / restoring"
+            row "" "dgpu_disable is 0; waiting for the NVIDIA GPU to reappear on the PCI bus"
+        else
+            row "NVIDIA GPU on PCI" "$(dgv nvidia_on_pci)"
+            [ "$(dgv set_by_liberalis)" = yes ] && [ "$(dgv stuck_half_state)" != yes ] && row "" "switched off by Liberalis; plugging in brings it back"
+        fi
+        if [ "$(dgv stuck_half_state)" = yes ]; then
+            row "dGPU state" "STUCK: firmware says off, but the NVIDIA GPU is still on the PCI bus"
+            row "" "On battery Liberalis will finish the cutoff; plugged in (or: sudo liberalis-power dgpu-restore) brings the GPU back"
+        fi
+        if [ "$(dgv cardwire_down)" = yes ]; then
+            row "Cardwire service" "stopped  (the Cardwire app will show \"name is not activatable\" until it is started)"
+        elif [ "$(dgv cardwire_running)" = no ]; then
+            row "Cardwire service" "stopped"
+        elif [ "$(dgv cardwire_running)" = yes ]; then
+            row "Cardwire service" "running"
+        fi
+        if [ "$(dgv cardwire_source)" = unavailable ]; then
+            row "Cardwire settings" "could not be read (normal while the NVIDIA GPU is off)"
+        fi
+        [ -n "$(dgv cardwire_battery_switch)" ] && row "Cardwire switch on battery" "$(dgv cardwire_battery_switch)"
+        [ -n "$(dgv cardwire_mode)" ] && row "Cardwire mode" "$(dgv cardwire_mode)"
+        [ -n "$(dgv cardwire_ac_mode)" ] && row "Cardwire mode on AC" "$(dgv cardwire_ac_mode)"
+        [ -n "$(dgv cardwire_nvidia_block)" ] && row "Cardwire NVIDIA block" "$(dgv cardwire_nvidia_block)"
+        [ -n "$(dgv cardwire_display_switch)" ] && row "Cardwire display switch" "$(dgv cardwire_display_switch)"
+        [ -n "$(dgv cardwire_source)" ] && row "Cardwire read from" "$(dgv cardwire_source)"
+        row "dGPU cutoff last result" "$(dgv last)"
+        fi
+    fi
+    if [ -x "$LIBEXEC/liberalis-desktop-gpu" ]; then
+        local dr
+        dr=$("$LIBEXEC/liberalis-desktop-gpu" status 2>/dev/null)
+        drv() { printf '%s\n' "$dr" | sed -n "s/^$1=//p"; }
+        if [ "$(drv desktop_radeon)" = on ] && [ "$(drv nvidia_currently)" = off ]; then
+            row "Desktop on Radeon only" "on, card currently off"
+        elif [ "$(drv supported)" = no ]; then
+            row "Desktop on Radeon only" "$(drv desktop_radeon)  (not available: $(drv reason))"
+        else
+            row "Desktop on Radeon only" "$(drv desktop_radeon)"
+        fi
+        [ -n "$(drv this_session)" ] && row "KWin GPUs (this login)" "$(drv this_session)"
+        [ -n "$(drv last_skipped)" ] && row "Desktop on Radeon: last skip" "$(drv last_skipped)"
+    fi
+    if [ -x "$LIBEXEC/liberalis-asusd-tdp" ] && [ -e "${LIBERALIS_ASUSD_RON:-/etc/asusd/asusd.ron}" ]; then
+        echo "Battery TDP (asusd):"
+        "$LIBEXEC/liberalis-asusd-tdp" status 2>/dev/null | sed 's/^/  /'
+    elif [ -x "$LIBEXEC/liberalis-asusd-tdp" ]; then
+        row "Battery power limit (TDP)" "not applicable (no asusd / no ASUS firmware attributes)"
+    fi
+}
+
+case "${1:-status}" in
+    status) status ;;
+    apply)
+        need_root apply
+        "$LIBEXEC/liberalis-power-source"
+        ;;
+    tdp)
+        case "${2:-status}" in
+            status) "$LIBEXEC/liberalis-asusd-tdp" status ;;
+            on|off) need_root tdp "$2"; "$LIBEXEC/liberalis-asusd-tdp" "$2" "${@:3}" ;;
+            reapply) "$LIBEXEC/liberalis-asusd-tdp" reapply ;;
+            *) echo "usage: liberalis-power tdp status|on|off|reapply" >&2; exit 2 ;;
+        esac
+        ;;
+    baloo)
+        case "${2:-}" in
+            on) session_set PAUSE_BALOO 1; echo "Baloo will pause on battery." ;;
+            off) session_set PAUSE_BALOO 0; echo "Baloo keeps indexing on battery." ;;
+            *) echo "usage: liberalis-power baloo on|off" >&2; exit 2 ;;
+        esac
+        ;;
+    refresh)
+        case "${2:-}" in
+            on) session_set SWITCH_REFRESH 1; echo "Internal screen: 60 Hz on battery, highest rate on AC (applies now and on every plug/unplug)." ;;
+            off) session_set SWITCH_REFRESH 0; echo "Refresh rate is left alone. Set it in System Settings > Display if it is still at 60 Hz." ;;
+            *) echo "usage: liberalis-power refresh on|off" >&2; exit 2 ;;
+        esac
+        ;;
+    usb) "$LIBEXEC/liberalis-tuned-devices" usb-list ;;
+    dgpu-cutoff)
+        [ -x "$LIBEXEC/liberalis-dgpu-cutoff" ] || { echo "liberalis-dgpu-cutoff is not installed (run the V1.2.1 upgrade)" >&2; exit 1; }
+        case "${2:-status}" in
+            status) "$LIBEXEC/liberalis-dgpu-cutoff" status ;;
+            on) need_root dgpu-cutoff on; "$LIBEXEC/liberalis-dgpu-cutoff" enable ;;
+            off) need_root dgpu-cutoff off; "$LIBEXEC/liberalis-dgpu-cutoff" disable ;;
+            *) echo "usage: liberalis-power dgpu-cutoff status|on|off" >&2; exit 2 ;;
+        esac
+        ;;
+    dgpu-restore)
+        need_root dgpu-restore
+        "$LIBEXEC/liberalis-dgpu-cutoff" restore
+        ;;
+    desktop-radeon)
+        [ -x "$LIBEXEC/liberalis-desktop-gpu" ] || { echo "liberalis-desktop-gpu is not installed (run the V1.2.2 upgrade)" >&2; exit 1; }
+        case "${2:-status}" in
+            status) "$LIBEXEC/liberalis-desktop-gpu" status ;;
+            on|off) need_root desktop-radeon "$2"; "$LIBEXEC/liberalis-desktop-gpu" "$2" ;;
+            *) echo "usage: liberalis-power desktop-radeon status|on|off" >&2; exit 2 ;;
+        esac
+        ;;
+    gui) exec liberalis-power-gui "${@:2}" ;;
+    -h|--help|help) sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//' ;;
+    *) echo "unknown command: $1 (try --help)" >&2; exit 2 ;;
+esac

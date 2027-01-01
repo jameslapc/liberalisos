@@ -1,0 +1,22 @@
+[Unit]
+Description=Add the Flathub Flatpak remote (Liberalis, first boot only)
+Documentation=https://flathub.org/setup/Fedora
+# Runs once. Remove Flathub later with `flatpak remote-delete flathub`; it is
+# not re-added, because the marker below stays.
+ConditionPathExists=!/var/lib/flatpak/.liberalis-flathub-initialized
+ConditionPathExists=/usr/bin/flatpak
+After=flatpak-add-fedora-repos.service
+Before=flatpak-system-helper.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# Official https://dl.flathub.org/repo/flathub.flatpakrepo (fetched
+# 2026-11-14; same GPG key as Fedora's fedora-flathub-remote, but no Filter=),
+# so this works offline and gives the full, unfiltered Flathub catalog.
+ExecStart=/usr/bin/flatpak remote-add --system --if-not-exists flathub /usr/share/liberalis/flathub.flatpakrepo
+ExecStartPost=/usr/bin/mkdir -p /var/lib/flatpak
+ExecStartPost=/usr/bin/touch /var/lib/flatpak/.liberalis-flathub-initialized
+
+[Install]
+WantedBy=multi-user.target

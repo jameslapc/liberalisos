@@ -1,0 +1,589 @@
+#!/bin/bash
+# liberalis-undervolt — opt-in CPU undervolt (AMD Curve Optimizer) for
+# LiberalisOS. Off unless /etc/liberalis/undervolt.conf exists.
+#
+#   liberalis-undervolt status [--machine]
+#   sudo liberalis-undervolt verify
+#   liberalis-undervolt detect
+#   sudo liberalis-undervolt set -5|-10|-15
+#   sudo liberalis-undervolt reset
+#
+# Internal (systemd / sleep hook / boot branding):
+#   liberalis-undervolt apply --boot | --resume
+#   liberalis-undervolt mark-clean
+#   liberalis-undervolt menu-sync
+#
+# What it does: runs `ryzenadj --set-coall=<value>` (all-core Curve Optimizer)
+# on every boot (liberalis-undervolt.service) and after every resume
+# (/usr/lib/systemd/system-sleep/liberalis-undervolt), until you reset it.
+#
+# Units: Curve Optimizer COUNTS, not millivolts. AMD does not publish a fixed
+# mV per count (it is commonly quoted as roughly 3-5 mV and varies with
+# frequency). The SMU argument for a negative count N is 0x100000 - |N|
+# (20-bit two's complement): -5 = 0xFFFFB, -10 = 0xFFFF6, -15 = 0xFFFF1.
+# Same encoding as G-Helper (app/Pawn/RyzenSmu.cs EncodeCurve) and the
+# RyzenAdj community docs. RyzenAdj picks the SMU message per generation
+# (lib/api.c set_coall, commit 527cacc).
+#
+# Supported CPUs: the generations in
+# /usr/share/liberalis-welcome/undervolt-generations.tsv (family/model from
+# /proc/cpuinfo; needs both RyzenAdj set_coall and ryzen_smu support).
+# Strix Point (family 26, model 36, e.g. Ryzen AI 9 HX 370) is the tested
+# one; the others are marked untested. Anything not listed is refused.
+#
+# Read-back: the Curve Optimizer offset is write-only. Neither the SMU
+# interface RyzenAdj uses nor ryzen_smu has a getter, and `ryzenadj -i` does
+# not show it. What we can show: whether the SMU accepted the last write
+# (ryzenadj exit status + message), when, for which boot, and (on
+# generations with a PM table) that the SMU still answers. `verify` does that.
+#
+# Boot safety: when the undervolt is applied at boot, a marker is written.
+# A clean shutdown/reboot removes it (ExecStop=mark-clean). If the marker is
+# still there at the next boot, the previous boot crashed, froze or was
+# powered off while undervolted, so THIS boot skips the undervolt. After two
+# such failed boots in a row it stays off ("suspended") until you run
+# `set` or `reset` again.
+set -euo pipefail
+export LC_ALL=C
+
+CONF=${LIBERALIS_UNDERVOLT_CONF:-/etc/liberalis/undervolt.conf}
+STATE_DIR=${LIBERALIS_UNDERVOLT_STATE_DIR:-/var/lib/liberalis/undervolt}
+RUN_STATE=${LIBERALIS_UNDERVOLT_RUN_STATE:-/run/liberalis-undervolt.state}
+UNIT=liberalis-undervolt.service
+GEN_TABLE=${LIBERALIS_UNDERVOLT_GENERATIONS:-/usr/share/liberalis-welcome/undervolt-generations.tsv}
+LAST_APPLY="$STATE_DIR/last-apply"
+MENU_SRC=${LIBERALIS_UNDERVOLT_MENU_SRC:-/usr/share/liberalis-welcome/liberalis-undervolt.desktop}
+MENU_DEST=${LIBERALIS_UNDERVOLT_MENU_DEST:-/usr/local/share/applications/liberalis-undervolt.desktop}
+ALLOWED_OFFSETS="-5 -10 -15"
+MAX_FAILED_BOOTS=2
+
+say() { printf '%s\n' "$*"; }
+log() {
+    say "$*"
+    if command -v logger >/dev/null 2>&1; then
+        logger -t liberalis-undervolt -- "$*" 2>/dev/null || true
+    fi
+}
+
+need_root() {
+    [ -n "${LIBERALIS_UNDERVOLT_ALLOW_NONROOT:-}" ] && return 0
+    if [ "$(id -u)" -ne 0 ]; then
+        say "liberalis-undervolt: '$1' needs root. Run: sudo liberalis-undervolt $*" >&2
+        exit 4
+    fi
+}
+
+# "family:model" from /proc/cpuinfo (decimal), or the test override.
+cpu_family_model() {
+    if [ -n "${LIBERALIS_UNDERVOLT_CPU:-}" ]; then
+        printf '%s' "$LIBERALIS_UNDERVOLT_CPU"
+        return
+    fi
+    awk -F': *' '
+        /^vendor_id/ && !v { v=$2 }
+        /^cpu family/ && !f { f=$2 }
+        /^model[ \t]*:/ && !m { m=$2 }
+        END { if (v == "AuthenticAMD") printf "%s:%s", f, m; else printf "other" }
+    ' /proc/cpuinfo 2>/dev/null || printf 'unknown'
+}
+
+cpu_name() {
+    if [ -n "${LIBERALIS_UNDERVOLT_CPU_NAME:-}" ]; then
+        printf '%s\n' "$LIBERALIS_UNDERVOLT_CPU_NAME"
+        return
+    fi
+    awk -F': *' '/^model name/ { print $2; exit }' /proc/cpuinfo 2>/dev/null || true
+}
+
+has_battery() {
+    if [ -n "${LIBERALIS_UNDERVOLT_HAS_BATTERY:-}" ]; then
+        case "$LIBERALIS_UNDERVOLT_HAS_BATTERY" in 1|yes|true) return 0 ;; *) return 1 ;; esac
+    fi
+    local d
+    for d in /sys/class/power_supply/*; do
+        [ -r "$d/type" ] || continue
+        [ "$(cat "$d/type" 2>/dev/null)" = "Battery" ] || continue
+        # skip mice/controllers (scope=Device)
+        [ "$(cat "$d/scope" 2>/dev/null || true)" = "Device" ] && continue
+        return 0
+    done
+    return 1
+}
+
+# Look up this CPU in the generation table. Sets GEN_* and returns
+#   0 supported, 1 not listed, 2 listed but laptop-only and no battery.
+GEN_KEY="" GEN_NAME="" GEN_TESTED="" GEN_MAILBOX="" GEN_MSG="" GEN_ENC="" GEN_READBACK="" GEN_LAPTOP="" GEN_EXAMPLES=""
+GEN_RC=""
+detect_generation() {
+    if [ -n "$GEN_RC" ]; then return "$GEN_RC"; fi
+    local fm fam mod line
+    fm=$(cpu_family_model)
+    fam=${fm%%:*} mod=${fm#*:}
+    GEN_RC=1
+    [ -r "$GEN_TABLE" ] || return 1
+    line=$(awk -F'\t' -v f="$fam" -v m="$mod" '
+        /^#/ || NF < 11 { next }
+        $3 == f { n = split($4, ms, ","); for (i = 1; i <= n; i++) if (ms[i] == m) { print; exit } }
+    ' "$GEN_TABLE")
+    [ -n "$line" ] || return 1
+    IFS=$'\t' read -r GEN_KEY GEN_NAME _ _ GEN_TESTED GEN_MAILBOX GEN_MSG GEN_ENC GEN_READBACK GEN_LAPTOP GEN_EXAMPLES <<<"$line"
+    if [ "$GEN_LAPTOP" = "yes" ] && ! has_battery; then
+        GEN_RC=2
+        return 2
+    fi
+    GEN_RC=0
+    return 0
+}
+
+cpu_supported() {
+    detect_generation
+}
+
+tested_label() {
+    if [ "$GEN_TESTED" = "yes" ]; then
+        printf 'tested'
+    else
+        printf 'untested, may not work on your CPU'
+    fi
+}
+
+unsupported_reason() {
+    detect_generation
+    case $? in
+        0) printf 'supported' ;;
+        2) printf '%s shares its CPU ID with a desktop chip; only offered on laptops (no battery found)' "$GEN_NAME" ;;
+        *) printf 'family:model %s is not in the supported list' "$(cpu_family_model)" ;;
+    esac
+}
+
+encode_offset() {
+    # co20: -5 -> 0xFFFFB ; -10 -> 0xFFFF6 ; -15 -> 0xFFFF1 (all listed
+    # generations use this encoding today; see the generation table).
+    local n=$1
+    case "${GEN_ENC:-co20}" in
+        co20) printf '0x%X' $(( 0x100000 + n )) ;;
+        *) say "Unknown Curve Optimizer encoding '$GEN_ENC' in $GEN_TABLE" >&2; return 1 ;;
+    esac
+}
+
+boot_id() {
+    if [ -n "${LIBERALIS_UNDERVOLT_BOOT_ID:-}" ]; then
+        printf '%s' "$LIBERALIS_UNDERVOLT_BOOT_ID"
+        return
+    fi
+    cat /proc/sys/kernel/random/boot_id 2>/dev/null || printf 'unknown'
+}
+
+# last-apply: one key=value per line, rewritten after every ryzenadj write.
+record_apply() {
+    local mode=$1 off=$2 value=$3 rc=$4 out=$5
+    mkdir -p "$STATE_DIR" 2>/dev/null || return 0
+    {
+        printf 'time=%s\n' "$(date -Is)"
+        printf 'boot_id=%s\n' "$(boot_id)"
+        printf 'mode=%s\n' "$mode"
+        printf 'offset=%s\n' "$off"
+        printf 'value=%s\n' "$value"
+        printf 'rc=%s\n' "$rc"
+        printf 'output=%s\n' "${out//$'\n'/ }"
+        printf 'generation=%s\n' "${GEN_KEY:-unknown}"
+    } > "$LAST_APPLY.tmp" 2>/dev/null && mv -f "$LAST_APPLY.tmp" "$LAST_APPLY" 2>/dev/null || true
+}
+
+last_apply_get() {
+    [ -r "$LAST_APPLY" ] || return 1
+    sed -n "s/^$1=//p" "$LAST_APPLY" | tail -n 1
+}
+
+valid_offset() {
+    local o
+    for o in $ALLOWED_OFFSETS; do
+        [ "$1" = "$o" ] && return 0
+    done
+    return 1
+}
+
+configured_offset() {
+    [ -r "$CONF" ] || return 1
+    local v
+    v=$(sed -n 's/^CO_OFFSET=\(-\{0,1\}[0-9]\{1,3\}\)[[:space:]]*$/\1/p' "$CONF" | tail -n 1)
+    valid_offset "$v" || return 1
+    printf '%s' "$v"
+}
+
+ryzenadj_bin() {
+    if [ -n "${LIBERALIS_UNDERVOLT_RYZENADJ:-}" ]; then
+        printf '%s' "$LIBERALIS_UNDERVOLT_RYZENADJ"
+        return 0
+    fi
+    command -v ryzenadj 2>/dev/null
+}
+
+load_smu() {
+    [ -d /sys/kernel/ryzen_smu_drv ] && return 0
+    modprobe ryzen_smu >/dev/null 2>&1 || true
+    [ -d /sys/kernel/ryzen_smu_drv ]
+}
+
+write_run_state() {
+    mkdir -p "$(dirname "$RUN_STATE")" 2>/dev/null || true
+    printf '%s\n' "$*" > "$RUN_STATE" 2>/dev/null || true
+}
+
+# run_ryzenadj VALUE MODE OFFSET: write the all-core CO, record the result.
+run_ryzenadj() {
+    local value=$1 mode=${2:-manual} off=${3:-0} bin out rc=0
+    bin=$(ryzenadj_bin) || { log "ryzenadj is not installed"; record_apply "$mode" "$off" "$value" 127 "ryzenadj not installed"; return 1; }
+    if ! load_smu && [ -z "${LIBERALIS_UNDERVOLT_RYZENADJ:-}" ]; then
+        log "ryzen_smu kernel module is not loaded (not built yet, or Secure Boot key not enrolled). RyzenAdj's /dev/mem fallback is blocked by kernel lockdown under Secure Boot."
+    fi
+    out=$("$bin" --set-coall="$value" 2>&1) || rc=$?
+    # RyzenAdj exits 0 only when the SMU acknowledged the message; it also
+    # prints "Successfully set coall to N". Require both.
+    if [ "$rc" -eq 0 ] && ! printf '%s' "$out" | grep -q 'Successfully set coall'; then
+        rc=1
+    fi
+    record_apply "$mode" "$off" "$value" "$rc" "$out"
+    if [ "$rc" -eq 0 ]; then
+        log "ryzenadj --set-coall=$value: ${out//$'\n'/ }"
+        return 0
+    fi
+    log "ryzenadj --set-coall=$value FAILED (exit $rc): ${out//$'\n'/ }"
+    return 1
+}
+
+cmd_apply() {
+    local mode=${1:---boot} off value fails=0
+    off=$(configured_offset) || { write_run_state "stock (not configured)"; exit 0; }
+    if [ -e "$STATE_DIR/suspended" ]; then
+        log "Undervolt is suspended after $MAX_FAILED_BOOTS failed boots. Run 'liberalis-undervolt set $off' to try again or 'liberalis-undervolt reset'."
+        write_run_state "skipped: suspended after failed boots"
+        exit 0
+    fi
+    if ! cpu_supported; then
+        log "CPU not supported for the undervolt ($(unsupported_reason)); not applying."
+        write_run_state "skipped: unsupported CPU"
+        exit 0
+    fi
+    mkdir -p "$STATE_DIR"
+    case "$mode" in
+        --boot)
+            if [ -e "$STATE_DIR/pending" ]; then
+                fails=$(cat "$STATE_DIR/failed-boots" 2>/dev/null || echo 0)
+                case "$fails" in ''|*[!0-9]*) fails=0 ;; esac
+                fails=$((fails + 1))
+                printf '%s\n' "$fails" > "$STATE_DIR/failed-boots"
+                rm -f "$STATE_DIR/pending"
+                if [ "$fails" -ge "$MAX_FAILED_BOOTS" ]; then
+                    : > "$STATE_DIR/suspended"
+                    log "Previous boot did not shut down cleanly while undervolted ($fails in a row). Undervolt SUSPENDED until you run set or reset."
+                    write_run_state "skipped: suspended after $fails failed boots"
+                else
+                    log "Previous boot did not shut down cleanly while undervolted. Skipping the undervolt for this boot only."
+                    write_run_state "skipped: previous boot did not shut down cleanly"
+                fi
+                exit 0
+            fi
+            ;;
+        --resume)
+            case "$(cat "$RUN_STATE" 2>/dev/null || true)" in
+                applied*) ;;
+                *) exit 0 ;;
+            esac
+            ;;
+        *)
+            say "Unknown apply mode: $mode" >&2
+            exit 4
+            ;;
+    esac
+    value=$(encode_offset "$off")
+    if run_ryzenadj "$value" "${mode#--}" "$off"; then
+        [ "$mode" = "--boot" ] && : > "$STATE_DIR/pending"
+        write_run_state "applied $off ($value)"
+    else
+        write_run_state "failed $off ($value)"
+    fi
+    exit 0
+}
+
+cmd_mark_clean() {
+    case "$(cat "$RUN_STATE" 2>/dev/null || true)" in
+        applied*) rm -f "$STATE_DIR/failed-boots" ;;
+    esac
+    rm -f "$STATE_DIR/pending"
+    exit 0
+}
+
+cmd_set() {
+    local off=${1:-}
+    need_root set "$off"
+    if ! valid_offset "$off"; then
+        say "Usage: liberalis-undervolt set -5|-10|-15   (Curve Optimizer counts)" >&2
+        exit 4
+    fi
+    if ! cpu_supported; then
+        say "This CPU ($(cpu_name); family:model $(cpu_family_model)) is not supported: $(unsupported_reason). Refusing." >&2
+        exit 5
+    fi
+    if [ "$GEN_TESTED" != "yes" ]; then
+        say "Note: $GEN_NAME is untested with Liberalis; this may not work on your CPU." >&2
+    fi
+    if ! ryzenadj_bin >/dev/null; then
+        say "ryzenadj is not installed. Install it from Liberalis Welcome > CPU undervolt." >&2
+        exit 5
+    fi
+    mkdir -p "$(dirname "$CONF")" "$STATE_DIR"
+    {
+        printf '# Written by liberalis-undervolt on %s. Remove with: sudo liberalis-undervolt reset\n' "$(date -Is)"
+        printf '# All-core AMD Curve Optimizer offset in COUNTS (not mV). Allowed: %s\n' "$ALLOWED_OFFSETS"
+        printf 'CO_OFFSET=%s\n' "$off"
+    } > "$CONF.tmp"
+    chmod 0644 "$CONF.tmp"
+    mv -f "$CONF.tmp" "$CONF"
+    rm -f "$STATE_DIR/suspended" "$STATE_DIR/failed-boots" "$STATE_DIR/pending"
+    if command -v systemctl >/dev/null 2>&1 && [ -z "${LIBERALIS_UNDERVOLT_NO_SYSTEMD:-}" ]; then
+        systemctl enable "$UNIT" >/dev/null 2>&1 || true
+        # restart = mark-clean (ExecStop) then apply --boot, so the boot-safety
+        # marker is managed by the unit exactly as on a normal boot.
+        systemctl restart "$UNIT" || true
+    else
+        ( cmd_apply --boot )
+    fi
+    sync_menu || true
+    say "Undervolt set to $off Curve Optimizer counts ($(encode_offset "$off")) on $GEN_NAME ($(tested_label)). It is applied on every boot and after every resume until you reset it."
+    say "This boot: $(cat "$RUN_STATE" 2>/dev/null || echo unknown)"
+    say "If you get crashes or freezes: open Liberalis Welcome > CPU undervolt and press 'Reset to stock', or run: sudo liberalis-undervolt reset"
+    say "If the computer fails to boot, the next boot skips the undervolt automatically."
+}
+
+cmd_reset() {
+    need_root reset
+    local had=0
+    [ -e "$CONF" ] && had=1
+    rm -f "$CONF" "$STATE_DIR/suspended" "$STATE_DIR/failed-boots" "$STATE_DIR/pending"
+    if command -v systemctl >/dev/null 2>&1 && [ -z "${LIBERALIS_UNDERVOLT_NO_SYSTEMD:-}" ]; then
+        systemctl disable --now "$UNIT" >/dev/null 2>&1 || true
+    fi
+    if cpu_supported && ryzenadj_bin >/dev/null; then
+        run_ryzenadj 0 reset 0 || say "Could not write offset 0 now; stock settings return at the next reboot anyway."
+    fi
+    write_run_state "stock (reset)"
+    sync_menu || true
+    if [ "$had" -eq 1 ]; then
+        say "Undervolt removed. The CPU is back to stock (Curve Optimizer 0); a reboot also always starts at stock."
+    else
+        say "No undervolt was configured. CPU is at stock."
+    fi
+}
+
+# Works out whether the undervolt is in effect right now. Sets ACTIVE
+# (yes|no|stock) and ACTIVE_WHY. "yes" means: configured, applied in THIS
+# boot (boot id matches) and the SMU accepted the last write. It is not a
+# hardware read-back; that is not possible (see the header).
+ACTIVE="" ACTIVE_WHY=""
+active_now() {
+    local off st lrc lboot lmode ltime lval
+    st=$(cat "$RUN_STATE" 2>/dev/null || true)
+    if ! off=$(configured_offset); then
+        ACTIVE=stock
+        case "$st" in
+            "stock (reset)") ACTIVE_WHY="no undervolt configured; offset 0 was written at reset" ;;
+            *) ACTIVE_WHY="no undervolt configured (the CPU starts every boot at stock)" ;;
+        esac
+        return
+    fi
+    lrc=$(last_apply_get rc || true)
+    lboot=$(last_apply_get boot_id || true)
+    lmode=$(last_apply_get mode || true)
+    ltime=$(last_apply_get time || true)
+    lval=$(last_apply_get value || true)
+    case "$st" in
+        applied*)
+            if [ "$lrc" = "0" ] && [ "$lboot" = "$(boot_id)" ] && [ "$lval" = "$(encode_offset "$off")" ]; then
+                ACTIVE=yes
+                ACTIVE_WHY="the SMU accepted --set-coall=$lval at $ltime ($lmode); not read back from the CPU"
+            else
+                ACTIVE=no
+                ACTIVE_WHY="this boot says applied but the last write record does not match (rc=${lrc:-?}, boot ${lboot:-?})"
+            fi
+            ;;
+        skipped:*) ACTIVE=no; ACTIVE_WHY="${st#skipped: }" ;;
+        failed*) ACTIVE=no; ACTIVE_WHY="ryzenadj failed (exit ${lrc:-?}): $(last_apply_get output || true)" ;;
+        "") ACTIVE=no; ACTIVE_WHY="not applied this boot yet (service not run, or ryzen_smu not loaded)" ;;
+        *) ACTIVE=no; ACTIVE_WHY="$st" ;;
+    esac
+}
+
+# Boot-safety state: off | armed | engaged | suspended
+safety_state() {
+    local st
+    st=$(cat "$RUN_STATE" 2>/dev/null || true)
+    if [ -e "$STATE_DIR/suspended" ]; then printf 'suspended'; return; fi
+    case "$st" in
+        "skipped: previous boot"*|"skipped: suspended"*) printf 'engaged'; return ;;
+    esac
+    if [ -e "$STATE_DIR/pending" ]; then printf 'armed'; return; fi
+    printf 'off'
+}
+
+cmd_status() {
+    local off machine=0 bin en fails gen_rc safety
+    [ "${1:-}" = "--machine" ] && machine=1
+    gen_rc=0; detect_generation || gen_rc=$?
+    active_now
+    safety=$(safety_state)
+    fails=$(cat "$STATE_DIR/failed-boots" 2>/dev/null || echo 0)
+    off=$(configured_offset || true)
+    bin=$(ryzenadj_bin || true)
+    en=""
+    if command -v systemctl >/dev/null 2>&1 && [ -z "${LIBERALIS_UNDERVOLT_NO_SYSTEMD:-}" ]; then
+        en=$(systemctl is-enabled "$UNIT" 2>/dev/null || true)
+    fi
+    if [ "$machine" -eq 1 ]; then
+        printf 'cpu=%s\nfamily_model=%s\n' "$(cpu_name)" "$(cpu_family_model)"
+        printf 'supported=%s\nreason=%s\n' "$([ "$gen_rc" -eq 0 ] && echo yes || echo no)" "$(unsupported_reason)"
+        printf 'generation=%s\ngeneration_name=%s\ntested=%s\nreadback=%s\nsmu=%s %s\nexamples=%s\n' \
+            "$GEN_KEY" "$GEN_NAME" "$GEN_TESTED" "$GEN_READBACK" "$GEN_MAILBOX" "$GEN_MSG" "$GEN_EXAMPLES"
+        printf 'configured=%s\nactive=%s\nactive_why=%s\n' "${off:-stock}" "$ACTIVE" "$ACTIVE_WHY"
+        printf 'this_boot=%s\nservice=%s\nryzenadj=%s\nryzen_smu=%s\n' \
+            "$(cat "$RUN_STATE" 2>/dev/null || echo 'not applied')" "${en:-unknown}" "${bin:-missing}" \
+            "$([ -d /sys/kernel/ryzen_smu_drv ] && echo loaded || echo 'not loaded')"
+        printf 'safety=%s\nfailed_boots=%s\nmax_failed_boots=%s\n' "$safety" "$fails" "$MAX_FAILED_BOOTS"
+        local k
+        for k in time mode value rc output; do
+            printf 'last_%s=%s\n' "$k" "$(last_apply_get "$k" || true)"
+        done
+        return 0
+    fi
+    say "CPU:            $(cpu_name) (family:model $(cpu_family_model))"
+    case "$gen_rc" in
+        0) say "Generation:     $GEN_NAME ($(tested_label))" ;;
+        2) say "Generation:     $GEN_NAME (not offered: $(unsupported_reason))" ;;
+        *) say "Generation:     not supported ($(unsupported_reason))" ;;
+    esac
+    if [ "$gen_rc" -ne 1 ]; then
+        say "SMU command:    ryzenadj --set-coall ($GEN_MAILBOX message $GEN_MSG), value 0x100000+N"
+        if [ "$GEN_READBACK" = "pm-table" ]; then
+            say "Read-back:      CO offset not readable; SMU power table readable (sudo liberalis-undervolt verify)"
+        else
+            say "Read-back:      CO offset not readable; no PM table on this generation (only the SMU's accept/reject)"
+        fi
+    fi
+    if [ -n "$off" ]; then
+        say "Configured:     $off Curve Optimizer counts ($(encode_offset "$off")), every boot and resume"
+    else
+        say "Configured:     stock (no undervolt)"
+    fi
+    case "$ACTIVE" in
+        yes) say "Active now:     YES: $ACTIVE_WHY" ;;
+        stock) say "Active now:     no, stock: $ACTIVE_WHY" ;;
+        *) say "Active now:     NO: $ACTIVE_WHY" ;;
+    esac
+    case "$safety" in
+        engaged) say "Boot safety:    ENGAGED: this boot skipped the undervolt because the previous boot did not shut down cleanly" ;;
+        suspended) say "Boot safety:    SUSPENDED after $fails failed boots in a row; run set or reset" ;;
+        armed) say "Boot safety:    armed (cleared at clean shutdown; a crash makes the next boot skip)" ;;
+        *) say "Boot safety:    not engaged" ;;
+    esac
+    say "Failed boots:   $fails in a row (suspends at $MAX_FAILED_BOOTS)"
+    if [ -r "$LAST_APPLY" ]; then
+        say "Last write:     $(last_apply_get time) $(last_apply_get mode) --set-coall=$(last_apply_get value) exit $(last_apply_get rc): $(last_apply_get output)"
+    else
+        say "Last write:     none recorded"
+    fi
+    say "Service:        ${en:-unknown}"
+    say "ryzenadj:       ${bin:-not installed}"
+    if [ -d /sys/kernel/ryzen_smu_drv ]; then say "ryzen_smu:      loaded"; else say "ryzen_smu:      not loaded"; fi
+}
+
+# verify: talk to the SMU now (ryzenadj -i, no writes) and combine that with
+# the recorded state. Exit 0 = matches the configuration (or stock), 1 = an
+# undervolt is configured but not in effect, 2 = cannot talk to the SMU.
+cmd_verify() {
+    need_root verify
+    local bin out rc=0 fam smu pmt gen_rc=0
+    detect_generation || gen_rc=$?
+    active_now
+    say "Generation:     ${GEN_NAME:-unsupported} $([ "$gen_rc" -eq 0 ] && printf '(%s)' "$(tested_label)")"
+    if ! bin=$(ryzenadj_bin); then
+        say "SMU:            cannot check, ryzenadj is not installed"
+        exit 2
+    fi
+    load_smu || [ -n "${LIBERALIS_UNDERVOLT_RYZENADJ:-}" ] || say "ryzen_smu:      not loaded"
+    out=$("$bin" -i 2>&1) || rc=$?
+    fam=$(printf '%s\n' "$out" | sed -n 's/^CPU Family: *//p' | head -n 1)
+    smu=$(printf '%s\n' "$out" | sed -n 's/^SMU BIOS Interface Version: *//p' | head -n 1)
+    pmt=$(printf '%s\n' "$out" | sed -n 's/^PM Table Version: *//p' | head -n 1)
+    say "RyzenAdj sees:  ${fam:-nothing} (ryzenadj -i exit $rc)"
+    say "SMU interface:  ${smu:-not reachable}"
+    if [ -n "$pmt" ] && ! printf '%s' "$out" | grep -q 'Unable to'; then
+        say "PM table:       readable (version $pmt)"
+    elif [ "$GEN_READBACK" = "pm-table" ]; then
+        say "PM table:       not readable: $(printf '%s\n' "$out" | grep -m1 'Unable to' || echo 'no table')"
+    else
+        say "PM table:       not available on this generation"
+    fi
+    say "CO read-back:   not possible (write-only; no SMU getter in RyzenAdj or ryzen_smu)"
+    case "$ACTIVE" in
+        yes) say "Active now:     YES: $ACTIVE_WHY" ;;
+        stock) say "Active now:     no, stock: $ACTIVE_WHY" ;;
+        *) say "Active now:     NO: $ACTIVE_WHY" ;;
+    esac
+    say "Boot safety:    $(safety_state)"
+    if [ "$rc" -ne 0 ] || [ -z "$smu" ]; then exit 2; fi
+    [ "$ACTIVE" = "no" ] && exit 1
+    exit 0
+}
+
+cmd_detect() {
+    local gen_rc=0
+    detect_generation || gen_rc=$?
+    if [ "$gen_rc" -eq 0 ]; then
+        printf '%s\t%s\t%s\t%s\n' "$GEN_KEY" "$GEN_NAME" "$(tested_label)" "$GEN_READBACK"
+        return 0
+    fi
+    printf 'unsupported\t%s\n' "$(unsupported_reason)"
+    return 3
+}
+
+# Show the "CPU Undervolt (Liberalis)" menu entry only where it can be used:
+# a supported CPU, or an undervolt is configured (so Reset stays reachable).
+# Called at boot by liberalis-apply-branding (not in the image build chroot).
+sync_menu() {
+    local show=0
+    cpu_supported && show=1
+    configured_offset >/dev/null && show=1
+    if [ "$show" -eq 1 ]; then
+        [ -r "$MENU_SRC" ] || return 0
+        if ! cmp -s "$MENU_SRC" "$MENU_DEST" 2>/dev/null; then
+            mkdir -p "$(dirname "$MENU_DEST")" && install -m 0644 "$MENU_SRC" "$MENU_DEST"
+        fi
+    else
+        rm -f "$MENU_DEST"
+    fi
+}
+
+usage() {
+    cat <<'USAGE'
+Usage:
+  liberalis-undervolt status [--machine]       generation, configured value, active now, boot safety
+  sudo liberalis-undervolt verify              ask the SMU now (ryzenadj -i) + recorded state
+  liberalis-undervolt detect                   CPU generation from the supported table
+  sudo liberalis-undervolt set -5|-10|-15     all-core Curve Optimizer counts (not mV)
+  sudo liberalis-undervolt reset               back to stock, and stop applying it
+USAGE
+}
+
+case "${1:-}" in
+    status) shift; cmd_status "${1:-}" ;;
+    verify) cmd_verify ;;
+    detect) cmd_detect ;;
+    menu-sync) need_root menu-sync; sync_menu ;;
+    set) shift; cmd_set "${1:-}" ;;
+    reset) cmd_reset ;;
+    apply) shift; need_root apply; cmd_apply "${1:---boot}" ;;
+    mark-clean) need_root mark-clean; cmd_mark_clean ;;
+    encode) shift; valid_offset "${1:-}" && encode_offset "$1" && echo ;;
+    -h|--help|help|"") usage ;;
+    *) usage >&2; exit 4 ;;
+esac

@@ -1,0 +1,2 @@
+# V1.2: per-user battery/AC session tweaks (pause Baloo on battery, optional 60 Hz)
+enable liberalis-power-session.service

@@ -1,0 +1,469 @@
+#!/usr/bin/python3
+"""liberalis-asusd-tdp: battery TDP (PPT) limit through asusd, Liberalis V1.2.4.
+
+asusd (asusctl 6.4+) stores power limits per power source AND platform
+profile in /etc/asusd/asusd.ron (dc_profile_tunings = on battery) and applies
+them itself whenever the profile or the power source changes. The CLI can
+only write the tuning for the *current* source and profile, so this tool
+edits the battery entry directly (asusd stopped while editing, backup first).
+
+    liberalis-asusd-tdp status
+    liberalis-asusd-tdp on  [--force]   battery profile: PL1 18 W, PL2 25 W, PL3 35 W
+    liberalis-asusd-tdp off             remove the Liberalis battery limits again
+    liberalis-asusd-tdp first-boot      "on" once (liberalis-asusd-tdp.service on new
+                                        installs, where asusd.ron only exists after
+                                        asusd's first start)
+    liberalis-asusd-tdp reapply         on battery: `asusctl profile set <Quiet>` so
+                                        asusd pushes the stored DC tunings into the
+                                        live PPT values, then verify those values
+
+Targets fit the GA403WW battery (DC) ranges from the kernel's asus-armoury
+table: PL1 15-35 W, PL2 25-35 W, PL3 35-65 W. On battery the live min/max
+from sysfs are used to clamp; on AC only known G14 boards are accepted.
+On AC nothing changes: asusd switches to the AC profile (Performance), the
+firmware resets the limits for it, and no AC tuning is written.
+
+Note: on some boards (GA403WW in newer kernels) the kernel refuses PPT
+writes unless a custom fan curve is active for the profile. `status` shows
+whether the limit is really in force; see TESTING-V1.2.md.
+
+Test hooks: LIBERALIS_ASUSD_RON, LIBERALIS_POWER_SYSFS,
+LIBERALIS_TDP_NO_SYSTEMCTL=1, LIBERALIS_TDP_BACKUP_DIR,
+LIBERALIS_ASUSCTL (asusctl stand-in for reapply).
+"""
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+RON = os.environ.get("LIBERALIS_ASUSD_RON", "/etc/asusd/asusd.ron")
+SYS = os.environ.get("LIBERALIS_POWER_SYSFS", "/sys")
+ATTR_DIR = os.path.join(SYS, "class/firmware-attributes/asus-armoury/attributes")
+BACKUP_DIR = os.environ.get("LIBERALIS_TDP_BACKUP_DIR", "/var/backups/liberalis-power")
+NO_SYSTEMCTL = os.environ.get("LIBERALIS_TDP_NO_SYSTEMCTL") in ("1", "yes", "true")
+DONE_FLAG = os.environ.get("LIBERALIS_TDP_DONE_FLAG", "/var/lib/liberalis/asusd-tdp-done")
+
+# sysfs attribute -> (asusd RON key, Liberalis battery target in W)
+TARGETS = (
+    ("ppt_pl1_spl", "PptPl1Spl", 18),
+    ("ppt_pl2_sppt", "PptPl2Sppt", 25),
+    ("ppt_pl3_fppt", "PptPl3Fppt", 35),
+)
+# Battery (dc_data) ranges from drivers/platform/x86/asus-armoury.h
+KNOWN_DC = {
+    "GA403WW": {"ppt_pl1_spl": (15, 35), "ppt_pl2_sppt": (25, 35), "ppt_pl3_fppt": (35, 65)},
+    "GA403WR": {"ppt_pl1_spl": (15, 35), "ppt_pl2_sppt": (25, 35), "ppt_pl3_fppt": (35, 65)},
+    "GA403WM": {"ppt_pl1_spl": (15, 35), "ppt_pl2_sppt": (25, 35), "ppt_pl3_fppt": (35, 65)},
+}
+
+
+def read(path, default=""):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return default
+
+
+def on_ac():
+    base = os.path.join(SYS, "class/power_supply")
+    have_bat = False
+    try:
+        names = sorted(os.listdir(base))
+    except OSError:
+        return True
+    for n in names:
+        t = read(os.path.join(base, n, "type"))
+        if t in ("Mains", "USB", "USB_C", "USB_PD", "USB_PD_DRP"):
+            if read(os.path.join(base, n, "online")) == "1":
+                return True
+        elif t == "Battery" and read(os.path.join(base, n, "scope")) != "Device":
+            have_bat = True
+    return not have_bat
+
+
+def present_attrs():
+    return [t for t in TARGETS if os.path.isdir(os.path.join(ATTR_DIR, t[0]))]
+
+
+# ---- minimal RON helpers (only what asusd.ron needs) ------------------------
+def _match(text, start, open_ch, close_ch):
+    """Index just past the bracket matching text[start] (== open_ch)."""
+    depth = 0
+    i = start
+    in_str = False
+    while i < len(text):
+        c = text[i]
+        if in_str:
+            if c == "\\":
+                i += 2
+                continue
+            if c == '"':
+                in_str = False
+        elif c == '"':
+            in_str = True
+        elif c == open_ch:
+            depth += 1
+        elif c == close_ch:
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    raise ValueError("unbalanced %s%s in asusd.ron" % (open_ch, close_ch))
+
+
+def find_map(text, key):
+    """(start, end) of the {...} value of top-level `key:`."""
+    m = re.search(r"\b%s\s*:\s*\{" % re.escape(key), text)
+    if not m:
+        return None
+    s = m.end() - 1
+    return s, _match(text, s, "{", "}")
+
+
+def find_entry(text, mstart, mend, name):
+    """(start, end) of `Name: (...)` at depth 0 inside the map, or None."""
+    depth = 0
+    i = mstart + 1
+    in_str = False
+    while i < mend - 1:
+        c = text[i]
+        if in_str:
+            if c == '"':
+                in_str = False
+        elif c == '"':
+            in_str = True
+        elif c in "({[":
+            depth += 1
+        elif c in ")}]":
+            depth -= 1
+        elif depth == 0:
+            m = re.compile(r"%s\s*:\s*\(" % re.escape(name)).match(text, i)
+            if m and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")):
+                ps = m.end() - 1
+                return i, _match(text, ps, "(", ")")
+        i += 1
+    return None
+
+
+def parse_entry(entry):
+    en = re.search(r"enabled\s*:\s*(true|false)", entry)
+    g = re.search(r"group\s*:\s*\{([^}]*)\}", entry)
+    group = {}
+    if g:
+        for k, v in re.findall(r"(\w+)\s*:\s*(-?\d+)", g.group(1)):
+            group[k] = int(v)
+    return (en.group(1) == "true") if en else False, group
+
+
+def battery_profile(text):
+    m = re.search(r"\bplatform_profile_on_battery\s*:\s*(\w+)", text)
+    return m.group(1) if m else "Quiet"
+
+
+def ac_profile(text):
+    m = re.search(r"\bplatform_profile_on_ac\s*:\s*(\w+)", text)
+    return m.group(1) if m else "Performance"
+
+
+def ppt_match(group, values):
+    """True if the Liberalis PPT keys (PL1/PL2/PL3) match, ignoring extra
+    fields such as NvTempTarget, DgpuTgp or NvDynamicBoost."""
+    if not values:
+        return False
+    return all(group.get(k) == v for k, v in values.items())
+
+
+def plan_values():
+    """{ron_key: watts} for the PPT attributes this laptop has, or an error string."""
+    attrs = present_attrs()
+    if not attrs:
+        return None, "this laptop exposes no asus-armoury PPT attributes (needs the asus-armoury driver and a supported board)"
+    board = read(os.path.join(SYS, "class/dmi/id/board_name"))
+    battery = not on_ac()
+    out = {}
+    for sysname, ronkey, target in attrs:
+        if battery:
+            lo = int(read(os.path.join(ATTR_DIR, sysname, "min_value"), "0") or 0)
+            hi = int(read(os.path.join(ATTR_DIR, sysname, "max_value"), "0") or 0)
+        elif board in KNOWN_DC:
+            lo, hi = KNOWN_DC[board][sysname]
+        else:
+            return None, ("on AC the battery limits of board '%s' cannot be read; unplug the charger "
+                          "and run this again" % (board or "unknown"))
+        val = target
+        if hi and val > hi:
+            val = hi
+        if lo and val < lo:
+            val = lo
+        out[ronkey] = val
+    return out, ""
+
+
+def entry_text(profile, enabled, group):
+    inner = ", ".join("%s: %d" % (k, v) for k, v in group.items())
+    return "%s: (enabled: %s, group: {%s})" % (profile, "true" if enabled else "false", inner)
+
+
+def set_entry(text, profile, new_entry):
+    span = find_map(text, "dc_profile_tunings")
+    if span is None:
+        # Very old config without tunings: add the field before the last ')'.
+        close = text.rstrip().rfind(")")
+        if close < 0:
+            raise ValueError("asusd.ron has an unexpected format")
+        return text[:close] + "    dc_profile_tunings: {%s},\n" % new_entry + text[close:]
+    ms, me = span
+    ent = find_entry(text, ms, me, profile)
+    if ent:
+        return text[: ent[0]] + new_entry + text[ent[1]:]
+    return text[: ms + 1] + new_entry + "," + text[ms + 1:]
+
+
+def current_entry(text, profile):
+    span = find_map(text, "dc_profile_tunings")
+    if span is None:
+        return None
+    ent = find_entry(text, span[0], span[1], profile)
+    return text[ent[0]: ent[1]] if ent else None
+
+
+def systemctl(*args):
+    if NO_SYSTEMCTL:
+        return 0
+    return subprocess.call(["systemctl", *args], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def write_ron(new_text):
+    os.makedirs(BACKUP_DIR, exist_ok=True)
+    backup = os.path.join(BACKUP_DIR, "asusd.ron.%s-%d" % (time.strftime("%Y%m%d-%H%M%S"), os.getpid()))
+    shutil.copy2(RON, backup)
+    tmp = RON + ".liberalis-tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(new_text)
+    shutil.copymode(RON, tmp)
+    os.replace(tmp, RON)
+    if not NO_SYSTEMCTL and shutil.which("restorecon"):
+        subprocess.call(["restorecon", RON], stderr=subprocess.DEVNULL)
+    return backup
+
+
+def edit(fn):
+    """Stop asusd (it rewrites asusd.ron on exit), edit, start it again."""
+    was_active = systemctl("is-active", "-q", "asusd.service") == 0
+    if was_active:
+        systemctl("stop", "asusd.service")
+    try:
+        with open(RON, encoding="utf-8") as f:
+            text = f.read()
+        new = fn(text)
+        backup = None
+        if new is not None and new != text:
+            backup = write_ron(new)
+        return backup
+    finally:
+        if was_active:
+            systemctl("start", "asusd.service")
+
+
+def cmd_status():
+    if not os.path.exists(RON):
+        print("asusd config: %s not found (is asusctl installed and asusd started once?)" % RON)
+        return 1
+    with open(RON, encoding="utf-8") as f:
+        text = f.read()
+    bp, ap = battery_profile(text), ac_profile(text)
+    print("asusd profiles: battery=%s, AC=%s" % (bp, ap))
+    ent = current_entry(text, bp)
+    if ent:
+        enabled, group = parse_entry(ent)
+        mine, _ = plan_values()
+        tag = ""
+        if enabled and mine and ppt_match(group, mine):
+            tag = "  (Liberalis battery TDP: ON)"
+        elif enabled and group:
+            tag = "  (custom limits)"
+        else:
+            tag = "  (no battery limit set: firmware default)"
+        print("battery tuning: %s%s" % (ent, tag))
+    else:
+        print("battery tuning: none (firmware default)")
+    attrs = present_attrs()
+    if attrs:
+        live = ", ".join("%s=%s W" % (s, read(os.path.join(ATTR_DIR, s, "current_value"), "?")) for s, _, _ in attrs)
+        print("live limits now (%s): %s" % ("AC" if on_ac() else "battery", live))
+    else:
+        print("live limits: no asus-armoury PPT attributes on this machine")
+    if bp == ap:
+        print("note: battery and AC use the same profile (%s), so a battery limit would also stay on AC" % bp)
+    return 0
+
+
+def cmd_on(force):
+    if not os.path.exists(RON):
+        print("ERROR %s not found: install asusctl and start asusd first" % RON)
+        return 3
+    values, err = plan_values()
+    if values is None:
+        print("SKIP " + err)
+        return 3
+    result = {}
+
+    def fn(text):
+        bp, ap = battery_profile(text), ac_profile(text)
+        if bp == ap:
+            result["msg"] = ("SKIP battery and AC both use the %s profile; a battery limit would stick on AC. "
+                             "Set different profiles first (Quiet on battery, Performance on AC; asusctl profile set <name>, no -P or -b)" % bp)
+            return None
+        ent = current_entry(text, bp)
+        if ent:
+            enabled, group = parse_entry(ent)
+            if enabled and ppt_match(group, values):
+                result["msg"] = "OK battery TDP already on for %s (PL1/PL2/PL3 match; extra fields left as they are): %s" % (bp, ent)
+                return None
+            if enabled and group and not force:
+                result["msg"] = "SKIP %s already has custom battery limits (%s); use --force to replace them" % (bp, ent)
+                return None
+        new = entry_text(bp, True, values)
+        result["msg"] = "OK battery TDP for %s: %s" % (bp, new)
+        return set_entry(text, bp, new)
+
+    backup = edit(fn)
+    print(result.get("msg", "OK"))
+    if backup:
+        print("backup: %s" % backup)
+    return 0 if result.get("msg", "OK").startswith("OK") else 3
+
+
+def cmd_off():
+    if not os.path.exists(RON):
+        print("OK nothing to undo (%s not found)" % RON)
+        return 0
+    values, _ = plan_values()
+    result = {}
+
+    def fn(text):
+        bp = battery_profile(text)
+        ent = current_entry(text, bp)
+        if not ent:
+            result["msg"] = "OK no battery tuning for %s" % bp
+            return None
+        enabled, group = parse_entry(ent)
+        ours = values or {k: v for _, k, v in TARGETS}
+        if not enabled or not group:
+            result["msg"] = "OK battery tuning for %s already off" % bp
+            return None
+        if not ppt_match(group, ours):  # different PL1/PL2/PL3: not Liberalis
+            result["msg"] = "SKIP %s has custom limits not set by Liberalis (%s); left alone" % (bp, ent)
+            return None
+        result["msg"] = "OK battery TDP limit removed for %s (firmware default again)" % bp
+        return set_entry(text, bp, entry_text(bp, False, {}))
+
+    backup = edit(fn)
+    print(result.get("msg", "OK"))
+    if backup:
+        print("backup: %s" % backup)
+    return 0
+
+
+def cmd_reapply():
+    """On battery, re-set the current platform profile so asusd reapplies the
+    stored DC tunings to the live firmware PPT values. Does not edit asusd.ron.
+    Syntax is `asusctl profile set|get|list|next|tuning` (no -P). Safe without root.
+    """
+    if on_ac():
+        print("OK on AC: not re-applying the battery profile")
+        return 0
+    bp = "Quiet"
+    if os.path.exists(RON):
+        with open(RON, encoding="utf-8") as f:
+            bp = battery_profile(f.read())
+    asusctl = os.environ.get("LIBERALIS_ASUSCTL", "asusctl")
+    cmd = [asusctl, "profile", "set", bp]
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True)
+    except FileNotFoundError:
+        print("SKIP asusctl not found; cannot reapply %s" % bp)
+        return 0
+    err = (p.stderr or p.stdout or "").strip()
+    wanted, _ = plan_values()
+    mine = wanted or {k: v for _, k, v in TARGETS}
+    live_bits = []
+    match = True
+    have_live = False
+    for sysfs, key, _default in TARGETS:
+        val = read(os.path.join(ATTR_DIR, sysfs, "current_value"), "")
+        live_bits.append("%s=%s" % (sysfs, val if val != "" else "?"))
+        if val != "":
+            have_live = True
+            try:
+                if int(val) != int(mine[key]):
+                    match = False
+            except ValueError:
+                match = False
+    live = ", ".join(live_bits) if live_bits else "none"
+    if p.returncode != 0:
+        print("WARN asusctl profile set %s failed%s" % (bp, (": " + err) if err else ""))
+        print("live limits now (battery): %s" % live)
+        return 1
+    if have_live and match:
+        print("OK reapplied profile %s; live limits: %s" % (bp, live))
+        return 0
+    if have_live:
+        want = "/".join(str(mine[k]) for _, k, _ in TARGETS)
+        print("WARN reapplied profile %s but live limits are %s (wanted PL1/PL2/PL3 %s)" % (bp, live, want))
+        return 1
+    print("OK reapplied profile %s (no asus-armoury PPT attributes to verify)" % bp)
+    return 0
+
+
+def cmd_first_boot():
+    """Run "on" once. Retried on later boots while asusd.ron is missing or the
+    battery ranges cannot be read yet (on AC with an unknown board)."""
+    if os.path.exists(DONE_FLAG):
+        return 0
+    if not os.path.exists(RON):
+        print("asusd.ron not there yet; will try again next boot")
+        return 0
+    import io
+    import contextlib
+
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        rc = cmd_on(False)
+    out = buf.getvalue()
+    print(out, end="")
+    retry = "unplug the charger" in out
+    if not retry:
+        os.makedirs(os.path.dirname(DONE_FLAG), exist_ok=True)
+        with open(DONE_FLAG, "w", encoding="utf-8") as f:
+            f.write(out)
+    return 0 if rc in (0, 3) else rc
+
+
+def main(argv):
+    if len(argv) < 2 or argv[1] in ("-h", "--help"):
+        print(__doc__)
+        return 0 if len(argv) >= 2 else 2
+    cmd = argv[1]
+    if cmd == "status":
+        return cmd_status()
+    if cmd in ("on", "off", "first-boot") and os.geteuid() != 0 and "LIBERALIS_ASUSD_RON" not in os.environ:
+        print("ERROR run with sudo")
+        return 1
+    if cmd == "on":
+        return cmd_on("--force" in argv[2:])
+    if cmd == "off":
+        return cmd_off()
+    if cmd == "first-boot":
+        return cmd_first_boot()
+    if cmd == "reapply":
+        return cmd_reapply()
+    print("unknown command: %s (try --help)" % cmd)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

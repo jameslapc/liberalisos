@@ -1,0 +1,66 @@
+#!/bin/bash
+# Copy the Liberalis GRUB theme to /boot and point /etc/default/grub at it.
+#
+# Why a script and not just a %post edit: Anaconda REWRITES /etc/default/grub
+# during installation (GRUB_TERMINAL_OUTPUT="console", no GRUB_THEME), so any
+# edit made in the live image is lost. liberalis-grub-theme.service runs this
+# once on the first boot of the installed system.
+#
+#   --no-mkconfig   only stage files/settings (used at image build time)
+set -euo pipefail
+SRC=/usr/share/liberalis/grub-theme/liberalis
+DST=/boot/grub2/themes/liberalis
+DEFAULTS=/etc/default/grub
+
+[ -d /boot/grub2 ] || { echo "no /boot/grub2, skipping"; exit 0; }
+mkdir -p "$DST"
+cp -a "$SRC/." "$DST/"
+
+# GRUB can only read its own .pf2 bitmap fonts. Generate them from DejaVu
+# (dejavu-sans-fonts / dejavu-sans-mono-fonts) with grub2-mkfont (grub2-tools-extra).
+mkfont() {  # <ttf> <size> <out>
+    [ -f "$DST/$3" ] && return 0
+    if command -v grub2-mkfont >/dev/null 2>&1 && [ -f "$1" ]; then
+        grub2-mkfont -s "$2" -o "$DST/$3" "$1"
+    else
+        echo "warning: cannot build $3 (grub2-mkfont or $1 missing); theme falls back to unicode.pf2" >&2
+    fi
+}
+SANS=/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf
+BOLD=/usr/share/fonts/dejavu-sans-fonts/DejaVuSans-Bold.ttf
+MONO=/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono.ttf
+mkfont "$SANS" 12 dejavu_sans_12.pf2
+mkfont "$SANS" 16 dejavu_sans_16.pf2
+mkfont "$BOLD" 16 dejavu_sans_bold_16.pf2
+mkfont "$MONO" 14 dejavu_sans_mono_14.pf2
+
+touch "$DEFAULTS"
+set_kv() {
+    if grep -q "^$1=" "$DEFAULTS"; then
+        sed -i "s|^$1=.*|$1=\"$2\"|" "$DEFAULTS"
+    else
+        echo "$1=\"$2\"" >> "$DEFAULTS"
+    fi
+}
+# Respect serial-console setups: if GRUB_TERMINAL is set, leave output alone.
+if ! grep -q '^GRUB_TERMINAL=' "$DEFAULTS"; then
+    set_kv GRUB_TERMINAL_OUTPUT gfxterm
+fi
+set_kv GRUB_THEME "$DST/theme.txt"
+grep -q '^GRUB_GFXMODE=' "$DEFAULTS" || echo 'GRUB_GFXMODE="auto"' >> "$DEFAULTS"
+# V1.1: always show the menu (older kernels one arrow key away). Fedora hides it
+# with menu_auto_hide=1 in grubenv on single-OS installs; the Anaconda profile
+# already says menu_auto_hide = False, this covers older installs too.
+set_kv GRUB_TIMEOUT_STYLE menu
+if grep -q '^GRUB_TIMEOUT=0*$\|^GRUB_TIMEOUT="0"$' "$DEFAULTS" || ! grep -q '^GRUB_TIMEOUT=' "$DEFAULTS"; then
+    set_kv GRUB_TIMEOUT 5
+fi
+if [ "${1:-}" != "--no-mkconfig" ] && command -v grub2-editenv >/dev/null 2>&1; then
+    grub2-editenv - unset menu_auto_hide || true
+fi
+
+if [ "${1:-}" != "--no-mkconfig" ]; then
+    # Fedora (BLS): the real config is /boot/grub2/grub.cfg for BIOS and UEFI;
+    # /boot/efi/EFI/fedora/grub.cfg is only a stub that loads it.
+    grub2-mkconfig -o /boot/grub2/grub.cfg
+fi

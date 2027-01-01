@@ -1,0 +1,14 @@
+[Unit]
+Description=Apply the LiberalisOS GRUB theme (first boot after install)
+ConditionPathExists=!/var/lib/liberalis/grub-theme.done
+ConditionKernelCommandLine=!rd.live.image
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/liberalis/liberalis-apply-grub-theme
+ExecStartPost=/usr/bin/mkdir -p /var/lib/liberalis
+ExecStartPost=/usr/bin/touch /var/lib/liberalis/grub-theme.done
+
+[Install]
+WantedBy=multi-user.target

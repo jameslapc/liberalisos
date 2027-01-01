@@ -1,0 +1,22 @@
+[Unit]
+Description=Liberalis battery/AC power settings (TuneD + asusd hybrid)
+Documentation=file:///usr/share/doc/liberalis-release/RELEASE-NOTES.md
+# Started at boot, by 90-liberalis-power-source.rules when the charger is
+# plugged or unplugged, and by the liberalis-power-source sleep hook after
+# resume. Does nothing unless asusctl manages power profiles.
+After=tuned.service asusd.service liberalis-dgpu-cutoff.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/liberalis/liberalis-power-source
+# V1.2.1: the dGPU cutoff may wait up to 15 s for the GPU to go idle.
+# V1.2.6 (review H4): worst case of a cut with every wait timing out is
+# about 4 min (normal: under 10 s); the EXIT trap undoes a half-done cut.
+# Pass 2 (M-D): 30 s lock wait + that worst case; the trap needs at most
+# ~30 s after SIGTERM (no blocking starts), so TimeoutStopSec is 45.
+TimeoutStartSec=300
+# V1.2.5: never hold up shutdown for minutes if a GPU restore is stuck in the kernel.
+TimeoutStopSec=45
+
+[Install]
+WantedBy=multi-user.target

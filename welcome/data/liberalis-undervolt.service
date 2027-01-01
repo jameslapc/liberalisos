@@ -1,0 +1,20 @@
+[Unit]
+Description=Liberalis CPU undervolt (AMD Curve Optimizer, opt-in)
+Documentation=man:systemd.service(5) file:///usr/share/doc/liberalis-release/RELEASE-NOTES.md
+# Only does anything after `liberalis-undervolt set` wrote this file.
+ConditionPathExists=/etc/liberalis/undervolt.conf
+After=systemd-modules-load.service local-fs.target
+Wants=systemd-modules-load.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# Applies the offset unless the previous boot did not shut down cleanly
+# while undervolted (boot-failure safety, see liberalis-undervolt).
+ExecStart=/usr/bin/liberalis-undervolt apply --boot
+# Runs on a clean shutdown/reboot only: clears the boot-safety marker.
+ExecStop=/usr/bin/liberalis-undervolt mark-clean
+TimeoutStartSec=60
+
+[Install]
+WantedBy=multi-user.target

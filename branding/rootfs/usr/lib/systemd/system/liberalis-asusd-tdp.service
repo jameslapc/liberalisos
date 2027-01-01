@@ -1,0 +1,20 @@
+[Unit]
+Description=Liberalis battery TDP limit for asusd (one time, new installs)
+Documentation=file:///usr/share/doc/liberalis-release/RELEASE-NOTES.md
+# asusd writes /etc/asusd/asusd.ron on its first start; this then adds the
+# Liberalis battery limit (PL1 18 W / PL2 25 W / PL3 35 W) once.
+ConditionPathExists=!/var/lib/liberalis/asusd-tdp-done
+# asusd is started by udev on ASUS laptops; Wants= also pulls it in here so
+# its settings file exists (Type=dbus: After= waits until it is ready).
+Wants=asusd.service
+After=asusd.service
+# Skip on a VM or any machine without ASUS firmware attributes
+# (no errors, no failed units).
+ConditionPathExists=/sys/class/firmware-attributes/asus-armoury
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/liberalis/liberalis-asusd-tdp first-boot
+
+[Install]
+WantedBy=multi-user.target

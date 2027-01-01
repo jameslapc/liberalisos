@@ -1,0 +1,47 @@
+[Unit]
+Description=Liberalis dGPU: persist dgpu_disable=0 early at shutdown (with root-port wake)
+Documentation=file:///usr/share/doc/liberalis-release/RELEASE-NOTES.md
+# V1.2.6.3: ExecStop runs at the start of a reboot/poweroff, so a woken
+# dgpu_disable=0 write (~7 s) finishes long before device_shutdown(). The
+# late liberalis-dgpu-cutoff.service ExecStop is unchanged (--no-wake) and
+# is a no-op once the value is already 0.
+#
+# Stop order is the REVERSE of start order. After= the units below means
+# this unit's ExecStop runs and finishes BEFORE liberalis-dgpu-cutoff,
+# asusd and cardwired are stopped (asusd must still be up for the write).
+# It is not ordered against user@.service, so it runs in parallel with the
+# session teardown, at the very start of the shutdown transaction.
+#
+# ExecStart is a no-op; ExecStop does the work, and only when the system
+# is already stopping (so `systemctl stop` / rollback is a no-op).
+#
+# Not ordered against or conflicting with sleep.target / suspend.target /
+# hibernate.target / hybrid-sleep.target: this unit never runs on suspend.
+# Sleep still uses /usr/lib/systemd/system-sleep/liberalis-power-source.
+DefaultDependencies=no
+After=local-fs.target asusd.service cardwired.service liberalis-dgpu-cutoff.service
+Wants=asusd.service
+Before=shutdown.target
+# Reboot, poweroff, halt, kexec only — not suspend/hibernate.
+Conflicts=shutdown.target
+# Skip on a VM or any machine without the ASUS dGPU firmware switch
+# (no errors, no failed units). The files stay installed.
+ConditionPathExists=/sys/class/firmware-attributes/asus-armoury/attributes/dgpu_disable
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/true
+ExecStop=/usr/libexec/liberalis/liberalis-dgpu-cutoff pre-shutdown
+# Bounded: a woken write is ~7 s plus up to 8 s of driver wait. A sysfs
+# write already inside the firmware (D state) cannot be killed; with the
+# wake that window is ~7 s, or ~20 s if the wake does not help.
+TimeoutStopSec=45
+# Override Fedora's service.d/10-timeout-abort.conf: a timeout must not
+# SIGABRT / coredump; just terminate and let shutdown continue. The late
+# cutoff ExecStop remains the fallback.
+TimeoutStopFailureMode=terminate
+SuccessExitStatus=0 1
+
+[Install]
+WantedBy=multi-user.target

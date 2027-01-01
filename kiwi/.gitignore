@@ -1,0 +1,4 @@
+root/
+config.sh
+# Keep the upstream Fedora config.sh; only the generated kiwi/config.sh is ignored.
+!upstream/config.sh

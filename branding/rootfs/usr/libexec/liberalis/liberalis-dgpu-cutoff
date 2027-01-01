@@ -1,0 +1,2930 @@
+#!/bin/bash
+# liberalis-dgpu-cutoff: Liberalis V1.2.6 "dGPU battery cutoff" (opt-in, default OFF).
+#
+# V1.2.6 (G14 ACPI tables + live tests, 29 Nov 2026): the cut used to save
+# nothing (~16 W idle either way). Liberalis removed the GPU from PCI itself
+# while something still had it open; the NVIDIA driver's remove then waits
+# forever for the last user, the firmware's eject never ran (the kernel's
+# ACPI hot-plug, acpiphp, answers the firmware's Eject Request even on this
+# native-pciehp slot and runs PEGP._EJ0, which calls \_SB.PCI0.GPP9.PG00._OFF;
+# checked against the DSDT and acpiphp_glue.c, pass 7), dgpu_disable=1 "failed" after ~15 s
+# (the firmware's WAT1 timeout), the GPU kept running with its power rail
+# (ACPI power resource PG00) on, and the stuck remove held the kernel's PCI
+# rescan lock for the rest of the boot (the plug-in rescan hang). Now: stop
+# every GPU service, require that nothing has the GPU's own nodes open, do
+# NOT remove the GPU ourselves, write dgpu_disable=1 and let the firmware
+# eject it (about 1 s); then read back that PG00 is off. Measured on the
+# G14: 16.9 W -> 5.2 W idle on battery. Plug-in never rescans the bus: we
+# wake the GPU's root port during the 0 write so the kernel powers the rail
+# (acpiphp answers the firmware's Bus Check, but PEGP._STA reports the GPU
+# absent while the port's link is down, so it powers nothing), then wait up to 30 s,
+# else leave it off until the next reboot and say so. Tasks stuck in the
+# kernel's PCI hot-plug path are detected and reported as "reboot
+# recommended" (Liberalis Power shows it), and no further GPU step is tried.
+#
+# V1.2.6.3 (G14 shutdown stall, 30 Nov 2026): ExecStop of
+# liberalis-dgpu-cutoff.service wrote dgpu_disable=0 with --no-wake, so the
+# firmware's 20 s wait for the GPU ran out (asus_armoury: Failed to set
+# current_value) and shutdown sat idle for ~18 s. liberalis-dgpu-pre-shutdown.service
+# now persists 0 WITH the root-port wake at the start of shutdown (After= the
+# cutoff unit and asusd, so it stops first; Conflicts=shutdown.target only, not sleep). The late ExecStop is
+# unchanged (--no-wake, no rescan) and is a no-op once the value is already 0.
+# The early path does not start nvidia-powerd or restart cardwired (the
+# shutdown transaction would conflict). If the GPU appears, it waits briefly
+# for the nvidia driver to bind so a probe is not still in flight, then the
+# rest of shutdown tears the GPU down normally. Pass 2 (M-1): the
+# early path still does not call cardwire_back; apply on AC and session-up
+# restore the saved Cardwire mode if MARK is gone, cardwire-mode.prev
+# remains, and dgpu_disable is 0 (never during shutdown, never on battery
+# while a cut is active, never when attr is still 1 with no Liberalis cut).
+# BUILD_ID is v1.2.6.4.
+#
+# V1.2.6.4 (G14 black screen after an overnight sleep, 4 Dec 2026): the
+# charger was pulled while the laptop slept with the dGPU on. The kernel
+# thaws userspace before systemd-sleep runs its post hooks, so udev's
+# power_supply change started liberalis-power-source -> apply ~0.7 s before
+# the post hook wrote resumed-at; resumed_recently() read the previous
+# resume's stamp (19 h old) and the cut was not deferred. The machine hung
+# ~1 s after resume and needed a forced power-off (EC/RTC reset). Now the
+# sleep hook also writes $RUN_DIR/sleeping at "pre" and removes it at
+# "post" (after resumed-at), and a battery cut that is due while that
+# marker exists or within RESUME_DELAY of resume is handed to
+# liberalis-dgpu-resume-settle.service (systemctl start --no-block; never
+# restarts a running one). That unit waits without the lock until the
+# system has settled (>= max(15, RESUME_DELAY) s after resume, no sleep
+# starting, asusd/NVIDIA/cardwired units not mid-start/stop and no queued
+# jobs for them, internal panel on; the last two are waived after
+# DGPU_SETTLE_SOFT_MAX s), then re-checks battery under the lock and cuts
+# like apply. It cancels on AC, a new suspend, cutoff off, or shutdown, and
+# hands over to the 3-minute retry after DGPU_SETTLE_MAX awake seconds.
+# Unplug while awake and not near a resume still cuts at once. Shutdown,
+# pre-shutdown, sleep-pre, restore and the AC bring-back are unchanged.
+#
+# V1.2.5 (G14 logs, Nov 2026): boot/restore on AC no longer dies with
+# "want: unbound variable" when no Cardwire mode was saved; a failed
+# dgpu_disable write is read back at once instead of retried (cuts took
+# ~50 s); restore waits for the firmware to hot-add the GPU before a
+# rescan, rescans only the GPU's root port, in the background with a
+# timeout (a global rescan hung the service in the kernel); the battery
+# cut waits ~20 s after resume; session-up only acts once the user
+# session wrote the flag; status caches Cardwire settings in
+# $XDG_RUNTIME_DIR when not root; each line is logged once.
+#
+# On battery it powers the NVIDIA GPU fully off through the ASUS firmware
+# switch dgpu_disable=1 (the firmware ejects the GPU and switches its power
+# rail off; about 11 W less on the G14). On AC, at boot on AC, before sleep
+# on AC, and at shutdown it sets dgpu_disable=0 again; the firmware brings
+# the GPU back once its root port is awake (no bus rescan; the fallback may
+# rescan that one port once, and a manual `restore` may rescan).
+#
+# V1.2.3: a live unplug after the GPU had been back on AC used to fail.
+# cardwired reopens /dev/nvidia* once it is running, and the firmware will
+# not take dgpu_disable=1 while those nodes are held. The cut now stops
+# cardwired (after switching it to Integrated), writes the switch, waits
+# until the GPU has left the PCI bus, then starts cardwired again. A stuck
+# half-state (dgpu_disable=1 but the GPU still on PCI) is detected and
+# repaired: finished on battery, restored on AC. Restore writes 0, waits
+# for the firmware to bring the GPU back (only a manual restore may
+# rescan), then restarts cardwired (and waits until it is up) so the next
+# unplug is not racing a restart.
+#
+# A flock lock lets only one cutoff run at a time. At boot on the G14, the
+# boot unit and a udev-started liberalis-power-source apply used to run
+# cut_off together, both writing dgpu_disable while asusd was still
+# starting; asusd timed out, asus_armoury returned an error, and the
+# display manager never started (black screen, no sddm/plasmalogin logs).
+# The battery cut is now deferred until ~45 s after graphical.target, never
+# races asusd or the display manager, and never writes dgpu_disable while
+# asusd is activating. dgpu_disable=0 write errors are retried with backoff
+# (dgpu_disable=1 is written once, V1.2.6). An EXIT trap starts cardwired
+# again if we stopped it, including on failure, but never while the
+# firmware may still be ejecting the GPU.
+# A boot safety net sets a marker at boot on battery and clears it only
+# after the user session is up and the deferred cutoff has finished. If
+# two consecutive boots never clear it (for example a black screen that
+# never reaches a login), the cutoff turns itself off, logs why, and
+# Liberalis Power offers a one-click re-enable.
+#
+#   liberalis-dgpu-cutoff status              state, no root needed
+#   liberalis-dgpu-cutoff enable|disable      turn the feature on/off (root)
+#   liberalis-dgpu-cutoff cardwire-sync       root: while the cutoff is on, make sure
+#                                             Cardwire's "Switch mode on battery" is off
+#   liberalis-dgpu-cutoff apply               act for the current power source (root;
+#                                             called by liberalis-power-source)
+#   liberalis-dgpu-cutoff restore             force dgpu_disable=0, wait, rescan only if needed (root;
+#                                             `liberalis-power dgpu-restore`)
+#   liberalis-dgpu-cutoff boot|shutdown       liberalis-dgpu-cutoff.service start/stop
+#   liberalis-dgpu-cutoff sleep-pre           systemd-sleep hook (before suspend)
+#   liberalis-dgpu-cutoff session-reached     no root: the user session is up (autostart)
+#   liberalis-dgpu-cutoff watch-clear         root: clear the boot marker if session + cut done
+#
+# Cutting off only happens when no app uses the GPU: no process other than
+# the desktop and GPU services (DGPU_IGNORE_HOLDERS: kwin_wayland, cardwired,
+# nvidia-powerd, nvidia-persistenced) has an NVIDIA device node open
+# (/dev/nvidia*, the NVIDIA render node), no display is lit on an
+# NVIDIA-driven output, and the MUX is not in dGPU-only mode. Otherwise it
+# logs why and tries again in 3 minutes (liberalis-dgpu-retry.timer) and on
+# every plug/unplug.
+#
+# The sequence mirrors Cardwire's Integrated mode, then goes one step
+# further: ask cardwired to switch to Integrated (its eBPF filter stops new
+# apps from opening the GPU, and it stops nvidia-powerd), stop
+# nvidia-powerd/persistenced, check for apps again, and if cardwired still
+# holds /dev/nvidia* stop cardwired.service. V1.2.6: nothing may still have
+# the GPU's own nodes open; Liberalis never removes the GPU from PCI itself.
+# Write dgpu_disable=1, let the firmware eject the GPU (acpiphp -> _EJ0),
+# wait until it has left the PCI bus, read the power rail back, and start
+# cardwired again. If the GPU does not leave: a kernel task stuck in PCI
+# hot-plug means "reboot recommended" and nothing more is touched; else
+# fully restore (dgpu_disable=0 if needed, wait for the firmware, Cardwire's
+# previous mode, cardwired). Back on AC: dgpu_disable=0, wait for the
+# firmware to bring the GPU back (no rescan), then restart cardwired (it
+# lists GPUs only at start; wait until it is up) and put Cardwire back in
+# the mode it had (normally Hybrid).
+#
+# Cardwire: its own "Switch mode on battery" is turned off while the cutoff
+# is on (and put back when the cutoff is turned off), so the two never race
+# on unplug/plug. Read and written through the running cardwired's D-Bus
+# Config interface (BatteryAutoSwitch), the store its GUI shows, and read
+# back to verify; cardwire.toml only while cardwired is stopped. "Switch
+# mode on AC power" (Hybrid), "External display auto-switch", "Experimental
+# NVIDIA block" and "Auto apply GPU state" are never changed.
+#
+# Log: journalctl -t liberalis-dgpu-cutoff (last result: liberalis-power status)
+#
+# Recovery if the GPU ever stays missing: sudo liberalis-power dgpu-restore,
+# then reboot while plugged in.
+#
+# Test hooks: LIBERALIS_POWER_SYSFS, LIBERALIS_POWER_ETC, LIBERALIS_POWER_RUN,
+# LIBERALIS_DGPU_STATE (state dir), LIBERALIS_DGPU_DEV (fake /dev),
+# LIBERALIS_DGPU_FUSER (fuser stand-in), LIBERALIS_DGPU_TEST=1 (PCI remove =
+# delete the fake dir, rescan = run $LIBERALIS_DGPU_TEST_RESCAN),
+# LIBERALIS_DGPU_SETTLE (seconds to wait), LIBERALIS_DGPU_PROC (fake /proc),
+# LIBERALIS_CARDWIRE_TOML, LIBERALIS_CARDWIRE_CLI, LIBERALIS_CARDWIRE_BUSCTL
+# (busctl stand-in), LIBERALIS_CARDWIRE_ACTIVE=1 (pretend cardwired runs; tests only).
+# $LIBERALIS_DGPU_STATE/fail-attr-set: next dgpu_disable=1 write fails once (no backoff retry).
+# $LIBERALIS_DGPU_STATE/cardwired.stopped-by-cutoff: test stand-in for a stopped cardwired.
+# LIBERALIS_DGPU_LOCK (lock file), LIBERALIS_DGPU_GRAPHICAL=0 (pretend the desktop is not up),
+# LIBERALIS_ASUSD_STATE=active|activating|failed|absent (asusd stand-in; default in tests: skip).
+# LIBERALIS_DGPU_RESCAN_TRIES (default 20), LIBERALIS_DGPU_RESCAN_SLEEP (seconds; 0 in tests).
+# LIBERALIS_ASUSD_TDP (liberalis-asusd-tdp stand-in for reapply).
+# V1.2.5: LIBERALIS_DGPU_PASSIVE_WAIT (seconds to wait for the firmware hot-add
+# before any rescan; default 12, 0 in tests), LIBERALIS_DGPU_RESCAN_TIMEOUT
+# (seconds one rescan may take; default 10), LIBERALIS_DGPU_ROOT_PORT (PCI
+# root port above the GPU; default saved at cut time, else 0000:00:03.1),
+# LIBERALIS_DGPU_RESUME_DELAY (seconds after resume before a battery cut;
+# default 20), $LIBERALIS_POWER_RUN/resumed-at (written by the sleep hook).
+# V1.2.6: LIBERALIS_DGPU_LOCK_WAIT (seconds to wait for the lock),
+# LIBERALIS_DGPU_RETURN_WAIT, LIBERALIS_DGPU_RAIL_WAIT, and tests only:
+# LIBERALIS_DGPU_TEST_NO_EJECT / _EJECT_STUCK / _RAIL_STUCK / _NO_HOTADD /
+# _RESPAWN (see test_firmware_eject, test_firmware_hotadd, test_service_exit),
+# LIBERALIS_DGPU_LOCK_EXTRA, LIBERALIS_DGPU_REOPEN_WAIT, and tests only:
+# LIBERALIS_DGPU_TEST_EJECT_SLOW=1|finish (an eject still running when the
+# write fails: the stack moves on between the two stuck scans; "finish" =
+# it then completes and the GPU stays on the bus).
+# Review pass 3: LIBERALIS_DGPU_DRIVER_WAIT (s to wait for the NVIDIA driver
+# after the GPU is back; default 10, 0 in tests), LIBERALIS_DGPU_POWERD_RECHECK
+# (s after the start to check nvidia-powerd; default 5), LIBERALIS_DGPU_QUIET_WAIT
+# (s to wait for hot-plug to go quiet before the 0 write; default 20),
+# LIBERALIS_DGPU_MAX_FAILS (failed cuts per boot before auto-retry stops; 2),
+# tests only: LIBERALIS_DGPU_TEST_POWERD=active|inactive (systemctl stand-in),
+# LIBERALIS_DGPU_TEST_POWERD_ENABLED=0 (nvidia-powerd.service not enabled),
+# LIBERALIS_DGPU_TEST_FAIL_ZERO=1 (the dgpu_disable=0 write fails).
+# V1.2.6.4: $LIBERALIS_POWER_RUN/sleeping (sleep hook, pre..post),
+# LIBERALIS_DGPU_SETTLE_MAX (awake s before handing over to the retry; 180),
+# LIBERALIS_DGPU_SETTLE_SOFT_MAX (s the unit/panel waits may add; 60),
+# LIBERALIS_DGPU_SLEEP_MARK_STALE (awake s before a leftover sleeping marker
+# is ignored; 60), LIBERALIS_DGPU_SETTLE_SLEEP (poll interval; 1, 0 in tests),
+# tests only: LIBERALIS_DGPU_TEST_SETTLE_BUSY (unit states string),
+# LIBERALIS_DGPU_TEST_SETTLE_STEP (script run each poll with the count).
+# Boot watch: $LIBERALIS_DGPU_STATE/dgpu-boot-pending, dgpu-boot-strikes,
+# dgpu-boot-cut-done, dgpu-cutoff-autodisabled; $LIBERALIS_POWER_RUN/session-reached.
+set -uo pipefail
+export LC_ALL=C
+LIB=${LIBERALIS_POWER_LIB:-/usr/libexec/liberalis/liberalis-power-lib.sh}
+# shellcheck source-path=SCRIPTDIR source=liberalis-power-lib.sh
+. "$LIB"
+
+CONF="$LP_ETC/liberalis/dgpu-cutoff"                  # on | off (absent = off)
+STATE=${LIBERALIS_DGPU_STATE:-/var/lib/liberalis}
+MARK="$STATE/dgpu-cutoff-active"                      # we set dgpu_disable=1 (survives reboot)
+LAST="$STATE/dgpu-cutoff.last"                        # last result, for `status`
+WATCH_PENDING="$STATE/dgpu-boot-pending"              # this boot still waiting for session + cut
+WATCH_STRIKES="$STATE/dgpu-boot-strikes"              # consecutive boots that did not clear
+WATCH_CUT_DONE="$STATE/dgpu-boot-cut-done"            # cutoff apply finished this boot
+WATCH_DISABLED="$STATE/dgpu-cutoff-autodisabled"      # reason if auto-disabled
+CW_PREV="$STATE/cardwire-battery-switch.prev"         # Cardwire value before we changed it
+CW_MODE_PREV="$STATE/cardwire-mode.prev"              # Cardwire mode before we set Integrated
+RUN_DIR=${LIBERALIS_POWER_RUN:-/run/liberalis-power}
+# L-1 (pass 3): once-per-boot WARNING marker for a failed cardwire_back.
+# /run/liberalis is tmpfs (cleared by a reboot). Tests set LIBERALIS_RUN.
+LIBERALIS_RUN=${LIBERALIS_RUN:-/run/liberalis}
+CW_BACK_FAIL_MARK="$LIBERALIS_RUN/cardwire-back-failed"
+SESSION_FLAG="$RUN_DIR/session-reached"               # written once the user session is up
+STOPPED="$RUN_DIR/dgpu-stopped-services"
+CW_STOPPED="$STATE/cardwired.stopped-by-cutoff"       # we stopped cardwired to release /dev/nvidia*
+CW_CACHE=""                                           # GetAll cache (status only); see cw_cache_dir
+ROOT_PORT_FILE="$STATE/dgpu-root-port"                # PCI root port above the GPU (saved at cut time)
+RESUMED_AT="$RUN_DIR/resumed-at"                      # epoch seconds, written by the sleep hook after resume
+SLEEPING="$RUN_DIR/sleeping"                          # V1.2.6.4: "epoch pid", sleep hook pre; removed at post
+SETTLE_UNIT=liberalis-dgpu-resume-settle.service       # V1.2.6.4: deferred battery cut after resume
+DEV=${LIBERALIS_DGPU_DEV:-/dev}
+FUSER=${LIBERALIS_DGPU_FUSER:-fuser}
+SETTLE=${LIBERALIS_DGPU_SETTLE:-15}
+CW_TOML=${LIBERALIS_CARDWIRE_TOML:-/etc/cardwire/cardwire.toml}
+CW_CLI=${LIBERALIS_CARDWIRE_CLI:-cardwire}
+TESTING=${LIBERALIS_DGPU_TEST:-}
+PROC=${LIBERALIS_DGPU_PROC:-/proc}
+TAG=liberalis-dgpu-cutoff
+# Processes that always hold the NVIDIA nodes while the driver is loaded and
+# cope with the GPU going away; they never block the cutoff. Comma list,
+# override in /etc/liberalis/power.conf (DGPU_IGNORE_HOLDERS=...).
+IGNORE_HOLDERS=$(lp_conf_get DGPU_IGNORE_HOLDERS "kwin_wayland,cardwired,nvidia-powerd,nvidia-persistenced")
+NV_SERVICES="nvidia-powerd.service nvidia-persistenced.service"
+# V1.2.6: the ACPI power resource that feeds the dGPU (G14: \_SB_.PCI0.GPP9.PG00,
+# the root port's _PR0/_PR3). Written without the leading backslash.
+POWER_RES=$(lp_conf_get DGPU_POWER_RESOURCE _SB_.PCI0.GPP9.PG00)
+# V1.2.6: 1 = never cut while any other process has the GPU's own nodes open
+# (nvidiaN, NVIDIA card/render node). A PCI remove then waits forever in the
+# NVIDIA driver and wedges PCI hot-plug until reboot. 0 = V1.2.5 behaviour.
+STRICT_HOLDERS=$(lp_conf_get DGPU_STRICT_HOLDERS 1)
+REBOOT_FLAG="$RUN_DIR/reboot-recommended"            # V1.2.6: tmpfs, cleared by a reboot
+CRIT="$RUN_DIR/cut-critical"                          # V1.2.6 (H-C): dgpu_disable=1 written, eject may be running
+PORT_SAVED="$RUN_DIR/dgpu-port-control.saved"         # V1.2.6 (restore fallback): root port power/control before we set it
+CUT_FAILS="$RUN_DIR/dgpu-cut-failures"                # V1.2.6 (pass 3, M2): failed cuts after the write, this boot
+
+stdout_is_journal() {  # 0 when our stdout is the systemd journal stream (JOURNAL_STREAM=dev:ino)
+    local me=$BASHPID cur
+    [ -n "${JOURNAL_STREAM:-}" ] || return 1
+    cur=$(stat -L -c '%d:%i' "/proc/$me/fd/1" 2>/dev/null) || return 1
+    [ "$cur" = "$JOURNAL_STREAM" ]
+}
+log() {  # V1.2.5: one journal line per message (tag liberalis-dgpu-cutoff), not two
+    if [ -z "$TESTING" ] && command -v logger >/dev/null 2>&1; then
+        logger -t "$TAG" -- "$*" 2>/dev/null || true
+        stdout_is_journal && return 0
+    fi
+    printf '%s\n' "$*"
+}
+remember() {  # last result line, with time
+    mkdir -p "$STATE" 2>/dev/null || return 0
+    printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M')" "$*" >"$LAST" 2>/dev/null || true
+}
+sysctl_() {  # systemctl, skipped in tests
+    [ -n "$TESTING" ] && return 0
+    command -v systemctl >/dev/null 2>&1 || return 0
+    systemctl "$@"
+}
+system_is_stopping() {  # 0 = reboot/poweroff transaction has started
+    # Tests: LIBERALIS_DGPU_TEST_STOPPING=1 (sysctl_ is a no-op in tests).
+    if [ -n "$TESTING" ]; then
+        [ "${LIBERALIS_DGPU_TEST_STOPPING:-}" = 1 ]
+        return $?
+    fi
+    [ "$(sysctl_ is-system-running 2>/dev/null)" = stopping ]
+}
+
+# Single-instance lock for every path that writes dgpu_disable or stops
+# cardwired (boot, apply from power-source/udev/timer/GUI, restore, shutdown).
+# At boot, udev can start liberalis-power-source in a separate transaction,
+# so Before= on the cutoff unit does not serialize the two.
+# V1.2.6: the wait is bounded (default 90 s; 20 s for sleep-pre and
+# shutdown), so a run that is stuck in the kernel can never hold up
+# suspend, shutdown or every later plug event. Background children never
+# inherit the lock fd (see rescan).
+# V1.2.6 (H-C): [extra seconds] = wait that much longer while a running cut
+# is inside the firmware eject ($CRIT), so sleep/shutdown does not start in
+# the middle of it. (L6) An apply that gives up re-arms the retry timer.
+dgpu_lock() {  # [max seconds to wait] [extra seconds while a cut is in the eject]
+    local lock w=${LIBERALIS_DGPU_LOCK_WAIT:-${1:-90}} x=${LIBERALIS_DGPU_LOCK_EXTRA:-${2:-0}}
+    mkdir -p "$RUN_DIR" 2>/dev/null || true
+    lock=${LIBERALIS_DGPU_LOCK:-$RUN_DIR/dgpu-cutoff.lock}
+    exec 9>"$lock"
+    if flock -n 9; then
+        :
+    else
+        log "another liberalis-dgpu-cutoff is already running; waiting up to ${w}s for the lock"
+        if ! flock -w "$w" 9; then
+            if [ "$x" -gt 0 ] 2>/dev/null && [ -e "$CRIT" ]; then
+                log "a cut is in the firmware eject right now; waiting up to ${x}s more before ${CMD:-this run}"
+                flock -w "$x" 9 || true
+            fi
+        fi
+        if ! flock -n 9; then
+            log "the dGPU cutoff lock is still busy; skipping this run (${CMD:-?})"
+            case "${CMD:-}" in apply|resume-settle) retry_later "another dGPU cutoff run held the lock" ;; esac
+            exit 0
+        fi
+        log "acquired the dGPU cutoff lock"
+    fi
+    rm -f "$CRIT"   # we hold the lock: a marker left now is from a killed run
+    # If we (or a crashed earlier run) stopped cardwired, start it again on
+    # any exit, including a failure, an early return, or systemd's stop
+    # timeout (SIGTERM). A cut that did not finish is undone (H4).
+    MAIN_PID=$BASHPID
+    trap 'cardwired_guard_exit' EXIT
+    # (L9) The EXIT trap itself only acts in the main shell.
+    trap 'exit 143' TERM INT HUP
+}
+
+# CUT_OPEN: 0 = nothing open; 1 = Cardwire/services changed, dgpu_disable=1
+# not written yet (safe to undo); 2 = dgpu_disable=1 written (or tried) and
+# the firmware eject may still be running: nothing may open the GPU (H-B).
+CUT_OPEN=0
+TRAP_FAST=0
+# (pass 3, L5) "critical" spans the write, the eject and, after a failed
+# eject, all of failed_cut_restore (up to ~2 min); sleep-pre waits at most
+# 45 s, which covers the dangerous part (the write and eject, ~30 s).
+set_cut_state() {  # 0|1|2; 2 also marks the critical section for sleep-pre (H-C)
+    CUT_OPEN=$1
+    if [ "$1" = 2 ]; then
+        mkdir -p "$RUN_DIR" 2>/dev/null || true
+        : >"$CRIT" 2>/dev/null || true
+    else
+        rm -f "$CRIT"
+    fi
+}
+cardwired_guard_exit() {
+    [ "$BASHPID" = "${MAIN_PID:-$BASHPID}" ] || return 0   # never in a $(...) child
+    # (M-D) systemd allows TimeoutStopSec after SIGTERM: no blocking starts here.
+    TRAP_FAST=1
+    port_release 2>/dev/null || true
+    if [ "$CUT_OPEN" = 2 ]; then
+        # (H-B) Killed after the write: the eject may still be running.
+        # Start nothing; the next apply (or a reboot) finishes the job.
+        local t
+        t=$(stuck_scan | tr '\n' ' ' | sed 's/ $//')
+        rm -f "$CRIT"
+        if [ -n "$t" ]; then
+            mark_reboot "kernel task stuck in PCI hot-plug: $t; the cut was interrupted during the firmware eject. If the screen stays black at the end of the reboot, hold the power button for 10 s"
+        else
+            log "the cut was interrupted after dgpu_disable=1; leaving the GPU services and cardwired stopped until the next run"
+            sysctl_ restart --no-block liberalis-dgpu-retry.timer >/dev/null 2>&1 || true
+        fi
+        return 0
+    fi
+    if [ "$CUT_OPEN" = 1 ]; then
+        CUT_OPEN=0
+        log "the cut did not finish; putting the GPU services and Cardwire back"
+        start_nv_services 2>/dev/null || true
+        start_cardwired 2>/dev/null || true
+        cardwire_back 2>/dev/null || true
+        return 0
+    fi
+    start_cardwired 2>/dev/null || true
+}
+
+asusd_state() {  # active | activating | failed | inactive | absent
+    if [ -n "$TESTING" ]; then
+        printf '%s' "${LIBERALIS_ASUSD_STATE:-skip}"
+        return 0
+    fi
+    command -v systemctl >/dev/null 2>&1 || { printf 'absent'; return 0; }
+    if ! systemctl list-unit-files asusd.service >/dev/null 2>&1; then
+        printf 'absent'
+        return 0
+    fi
+    local st
+    st=$(systemctl is-active asusd.service 2>/dev/null || true)
+    # V1.2.6 (M5): early in boot asusd is still "inactive" (not started
+    # yet). If it is enabled and the system is still starting, wait for it.
+    if [ "$st" = inactive ] && systemctl is-enabled -q asusd.service 2>/dev/null; then
+        case "$(systemctl is-system-running 2>/dev/null)" in
+            initializing|starting) st=pending ;;
+        esac
+    fi
+    printf '%s' "$st"
+}
+
+# Never write dgpu_disable while asusd is activating (it talks to the same
+# asus_armoury firmware attributes; a race timed out asusd and black-screened).
+wait_asusd() {  # 0 = safe to write, 1 = still not safe
+    local i=0 max=45 st
+    st=$(asusd_state)
+    case "$st" in
+        skip|active|inactive|failed|absent|"") return 0 ;;
+    esac
+    case "$st" in activating|pending) ;; *) return 0 ;; esac
+    log "waiting for asusd.service to finish starting before writing dgpu_disable"
+    ASUSD_WAITED=1
+    while [ "$i" -lt "$max" ]; do
+        if [ -n "$TESTING" ]; then return 1; fi
+        sleep 1; i=$((i + 1))
+        st=$(asusd_state)
+        case "$st" in activating|pending) ;; *) break ;; esac
+    done
+    if [ "$st" = activating ] || [ "$st" = pending ]; then
+        log "asusd.service is still activating after ${max}s; not writing dgpu_disable now"
+        return 1
+    fi
+    log "asusd.service is $st"
+    return 0
+}
+
+graphical_settled() {  # the display manager has started; safe to cut the dGPU
+    if [ -n "$TESTING" ]; then
+        [ "${LIBERALIS_DGPU_GRAPHICAL:-1}" != 0 ]
+        return $?
+    fi
+    systemctl is-active -q graphical.target 2>/dev/null
+}
+
+resume_delay() { local d=${LIBERALIS_DGPU_RESUME_DELAY:-}; [ -n "$d" ] || d=$(lp_conf_get DGPU_RESUME_DELAY 20); printf '%s' "${d:-20}"; }
+resumed_recently() {  # V1.2.5: the sleep hook wrote resumed-at less than RESUME_DELAY seconds ago
+    local at now d
+    [ -r "$RESUMED_AT" ] || return 1
+    at=$(head -n 1 "$RESUMED_AT" 2>/dev/null | tr -cd '0-9')
+    [ -n "$at" ] || return 1
+    now=$(date +%s); d=$(resume_delay)
+    [ "$d" -gt 0 ] 2>/dev/null || return 1
+    [ $((now - at)) -ge 0 ] && [ $((now - at)) -lt "$d" ]
+}
+# V1.2.6.4: a charger change while asleep reaches udev before the post
+# hook runs, so "the sleep hook marker is still there" also means "just
+# resumed" (or "about to sleep"): never cut in either case.
+in_sleep_window() { [ -e "$SLEEPING" ]; }
+sleep_token() { head -n 1 "$SLEEPING" 2>/dev/null; }
+resumed_at() { head -n 1 "$RESUMED_AT" 2>/dev/null | tr -cd '0-9'; }
+fresh_resume() { in_sleep_window || resumed_recently; }
+settle_min() { local d; d=$(resume_delay); [ "$d" -ge 15 ] 2>/dev/null || d=15; printf '%s' "$d"; }
+defer_cut_after_resume() {
+    # asusd re-applies its settings and the firmware sends GPU events right
+    # after resume; a cut at that moment stalled ~16 s per firmware write.
+    # V1.2.6.4: hand the cut to the settle unit (start, never restart: a
+    # running unit may already be inside a cut, and it re-reads the markers
+    # every second anyway). Fall back to the V1.2.5 timer if it is missing.
+    local why="just resumed"
+    in_sleep_window && why="resume not finished yet (sleep hook marker present)"
+    log "just resumed: delaying the dGPU cutoff ~$(resume_delay)s so asusd and the firmware settle"
+    log "resume-settle: deferring cut ~$(settle_min)s ($why); $SETTLE_UNIT waits until the system has settled"
+    remember "waiting: just resumed (cut once the system has settled, ~$(settle_min)s)"
+    if ! sysctl_ start --no-block "$SETTLE_UNIT" >/dev/null 2>&1; then
+        log "resume-settle: could not start $SETTLE_UNIT; falling back to liberalis-dgpu-resume.timer (~20 s)"
+        sysctl_ restart --no-block liberalis-dgpu-resume.timer >/dev/null 2>&1 || true
+    fi
+}
+
+settle_clock() {  # integer CLOCK_MONOTONIC seconds; this clock stops during suspend. /proc/uptime is CLOCK_BOOTTIME and does not.
+    local u
+    # Test-only override, honoured only when $TESTING is set.
+    if [ -n "$TESTING" ] && [ -n "${LIBERALIS_DGPU_TEST_CLOCK:-}" ]; then
+        if [ -f "$LIBERALIS_DGPU_TEST_CLOCK" ]; then
+            u=$(head -n 1 "$LIBERALIS_DGPU_TEST_CLOCK" 2>/dev/null | tr -cd '0-9')
+        else
+            u=$LIBERALIS_DGPU_TEST_CLOCK
+        fi
+    else
+        u=$(python3 -I -S -c 'import time; print(int(time.clock_gettime(time.CLOCK_MONOTONIC)))' 2>/dev/null || true)
+    fi
+    case "$u" in ''|*[!0-9]*) printf '0' ;; *) printf '%s' "$u" ;; esac
+}
+settle_elapsed() {  # <start CLOCK_MONOTONIC seconds>
+    local now e
+    now=$(settle_clock)
+    e=$((now - $1))
+    [ "$e" -ge 0 ] 2>/dev/null || e=0
+    printf '%s' "$e"
+}
+settle_conf() {  # <ENV suffix> <power.conf key> <default>: a whole number of seconds
+    local v
+    v=$(printenv "LIBERALIS_DGPU_$1" 2>/dev/null || true)
+    [ -n "$v" ] || v=$(lp_conf_get "$2" "$3")
+    case "$v" in ''|*[!0-9]*) v=$3 ;; esac
+    printf '%s' "$v"
+}
+settle_units_busy() {  # "unit(state) ..." for asusd/NVIDIA/cardwired units mid-transition or with a queued job
+    if [ -n "$TESTING" ]; then printf '%s' "${LIBERALIS_DGPU_TEST_SETTLE_BUSY:-}"; return 0; fi
+    command -v systemctl >/dev/null 2>&1 || return 0
+    local u st out="" jobs
+    for u in asusd.service nvidia-powerd.service nvidia-persistenced.service cardwired.service; do
+        st=$(systemctl show -p ActiveState --value "$u" 2>/dev/null || true)
+        case "$st" in activating|deactivating|reloading|refreshing) out="$out $u($st)" ;; esac
+    done
+    # e.g. asusd stopping nvidia-powerd on battery, or a queued cardwired restart
+    jobs=$(systemctl list-jobs --no-legend --plain 2>/dev/null \
+        | awk '$2 ~ /^(asusd|nvidia-powerd|nvidia-persistenced|cardwired)\.service$/ {printf " %s(job %s)", $2, $3}')
+    out="$out$jobs"
+    printf '%s' "${out# }"
+}
+panel_lit() {  # 0 = an internal panel on a non-NVIDIA card is enabled, or there is no internal panel to wait for
+    local c card found=0
+    for c in "$LP_SYS"/class/drm/card*-eDP-* "$LP_SYS"/class/drm/card*-LVDS-* "$LP_SYS"/class/drm/card*-DSI-*; do
+        [ -e "$c/enabled" ] || continue
+        card=${c##*/}; card=${card%%-*}
+        # Never read connector state on the NVIDIA side here (vendor is a cached sysfs value).
+        [ "$(cat "$LP_SYS/class/drm/$card/device/vendor" 2>/dev/null)" = 0x10de ] && continue
+        found=1
+        [ "$(cat "$c/enabled" 2>/dev/null)" = enabled ] && return 0
+    done
+    [ "$found" = 0 ]
+}
+settle_cancel() {  # 0 (and logged) = stop waiting: AC back, cutoff off, or shutting down
+    if system_is_stopping; then
+        log "resume-settle: cancelled (shutting down)"; remember "resume-settle cancelled: shutting down"; return 0
+    fi
+    if ! enabled; then
+        log "resume-settle: cancelled (cutoff switched off)"; remember "resume-settle cancelled: cutoff off"; return 0
+    fi
+    if lp_on_ac; then
+        log "resume-settle: cancelled (AC back)"; remember "resume-settle cancelled: AC back"; return 0
+    fi
+    return 1
+}
+# V1.2.6.4: liberalis-dgpu-resume-settle.service. Waits WITHOUT the lock,
+# bounding the wait by elapsed CLOCK_MONOTONIC seconds (that clock stops
+# during suspend; /proc/uptime is CLOCK_BOOTTIME and does not), then takes
+# the lock, re-checks everything and cuts like apply.
+resume_settle() {
+    local i=0 max soft stale min poll start start_tok tok last_ra ra now age hard soft_why busy
+    local hard_ok_at="" marker_start="" marker_age=0 marker_seen=0 prev_marker=0 last_msg="" msg="" rc=0 elapsed=0
+    max=$(settle_conf SETTLE_MAX DGPU_SETTLE_MAX 180)
+    soft=$(settle_conf SETTLE_SOFT_MAX DGPU_SETTLE_SOFT_MAX 60)
+    stale=$(settle_conf SLEEP_MARK_STALE DGPU_SLEEP_MARK_STALE 60)
+    poll=$(settle_conf SETTLE_SLEEP DGPU_SETTLE_SLEEP 1)
+    # Production polls at least once a second; tests may set 0.
+    if [ -z "$TESTING" ] && [ "$poll" -lt 1 ] 2>/dev/null; then poll=1; fi
+    min=$(settle_min)
+    start=$(settle_clock)
+    # A marker already present now belongs to the resume whose post hook has
+    # not run yet (udev beat it). A marker with any other token is a new suspend.
+    start_tok=$(sleep_token)
+    if in_sleep_window; then prev_marker=1; marker_seen=1; fi
+    last_ra=$(resumed_at)
+    log "resume-settle: waiting for the system to settle (>= ${min}s after resume, no sleep starting, asusd/NVIDIA services idle, internal panel on; at most ${max}s)"
+    while :; do
+        if [ -n "$TESTING" ] && [ -n "${LIBERALIS_DGPU_TEST_SETTLE_STEP:-}" ]; then
+            "$LIBERALIS_DGPU_TEST_SETTLE_STEP" "$i" || true
+        fi
+        settle_cancel && return 0
+        elapsed=$(settle_elapsed "$start")
+        if in_sleep_window; then
+            tok=$(sleep_token)
+            if [ "$prev_marker" = 0 ] || [ "$tok" != "$start_tok" ]; then
+                # A new suspend is starting. Never cut now; we are frozen
+                # through the sleep and wait again from the next resume (the
+                # post hook's start of this unit is then a no-op, so we must
+                # not exit and rely on being started again).
+                log "resume-settle: cancelled (suspending); waiting again after the next resume"
+                remember "resume-settle cancelled: suspending (waits again after resume)"
+                start_tok=$tok; prev_marker=1; marker_seen=1; marker_age=0; marker_start=""; hard_ok_at=""; i=0; last_msg=""
+                start=$(settle_clock); elapsed=0
+            fi
+            marker_seen=1
+            [ -n "$marker_start" ] || marker_start=$(settle_clock)
+            marker_age=$(settle_elapsed "$marker_start")
+            if [ "$marker_age" -gt "$stale" ]; then
+                log "WARNING resume-settle: the sleep marker is still there after ${stale}s awake (did the post-resume hook run?); ignoring it"
+                rm -f "$SLEEPING"
+                retry_later "the sleep marker was still there after ${stale}s awake"
+                return 0
+            fi
+        else
+            # Keep marker_age until the resumed-at check: a post hook that
+            # just cleared the marker is this resume, not a missed re-sleep.
+            prev_marker=0; start_tok=""; marker_start=""
+        fi
+        ra=$(resumed_at)
+        if [ "$ra" != "$last_ra" ]; then
+            # Expected once: the post hook of this resume wrote it. If no
+            # marker was seen at the last poll, we slept again in between
+            # (frozen before our next poll): start the wait again.
+            [ "$marker_seen" = 0 ] && [ "$i" -gt 0 ] && log "resume-settle: the system slept again during the wait; waiting again from the new resume"
+            last_ra=$ra; hard_ok_at=""; marker_age=0; marker_start=""; marker_seen=0
+        fi
+        hard=""
+        if in_sleep_window; then
+            hard="resume not finished yet (sleep hook marker present)"
+        elif [ -n "$ra" ]; then
+            now=$(date +%s); age=$((now - ra))
+            [ "$age" -ge 0 ] || age=$elapsed   # clock stepped backwards: count our own awake seconds
+            [ "$age" -lt "$min" ] && hard="${age}s since resume (need ${min}s)"
+        elif [ "$elapsed" -lt "$min" ]; then
+            hard="${elapsed}s awake (need ${min}s)"
+        fi
+        if [ -z "$hard" ]; then
+            [ -n "$hard_ok_at" ] || hard_ok_at=$(settle_clock)
+            busy=$(settle_units_busy)
+            soft_why=$busy
+            panel_lit || soft_why="${soft_why:+$soft_why, }internal panel not on yet"
+            [ -z "$soft_why" ] && break
+            if [ "$(settle_elapsed "$hard_ok_at")" -ge "$soft" ]; then
+                log "resume-settle: still waiting on: $soft_why after ${soft}s; cutting anyway (no sleep starting, ${min}s since resume, on battery)"
+                break
+            fi
+            msg="waiting on: $soft_why"
+        else
+            hard_ok_at=""
+            msg="waiting: $hard"
+        fi
+        if [ "$elapsed" -ge "$max" ]; then
+            log "resume-settle: not settled after ${max}s ($msg); handing over to the 3-minute retry"
+            retry_later "the system had not settled ${max}s after resume"
+            return 0
+        fi
+        [ "$msg" != "$last_msg" ] && log "resume-settle: $msg"
+        last_msg=$msg
+        [ "$poll" -gt 0 ] && sleep "$poll"
+        i=$((i + 1))
+    done
+    elapsed=$(settle_elapsed "$start")
+    log "resume-settle: settled after ${elapsed}s of waiting"
+    dgpu_lock 30
+    # Under the lock (sleep-pre takes the same lock before every suspend).
+    settle_cancel && return 0
+    if in_sleep_window; then
+        # A suspend started while we waited for the lock (sleep-pre holds it
+        # first). Hand the cut to the next resume: its post hook runs apply,
+        # which starts this unit again (we exit now, so that start is not a no-op).
+        log "resume-settle: cancelled (suspending); the next resume decides again"
+        remember "resume-settle cancelled: suspending"
+        return 0
+    fi
+    if ! graphical_settled; then
+        defer_cut_until_graphical
+        return 0
+    fi
+    if fresh_resume; then
+        log "resume-settle: resumed again while waiting for the lock; handing over to the 3-minute retry"
+        retry_later "resumed again during the settle lock wait"
+        return 0
+    fi
+    log "resume-settle: cutting now"
+    cut_off || rc=$?
+    watch_cut_done
+    return "$rc"
+}
+
+defer_cut_until_graphical() {
+    log "delaying the dGPU cutoff until ~45s after the desktop is up, so we do not race asusd or the display manager"
+    remember "waiting: desktop not up yet (deferred until after login)"
+    sysctl_ start --no-block liberalis-dgpu-after-graphical.timer >/dev/null 2>&1 || true
+}
+
+session_flag_reached() {
+    [ -s "$SESSION_FLAG" ]
+}
+
+prepare_session_flag() {
+    # V1.2.5: tmpfiles creates the empty flag (0666) at boot. Only create it
+    # if it is missing, and never rewrite or chmod an existing one: that
+    # used to trigger liberalis-dgpu-session-reached.path at boot.
+    mkdir -p "$RUN_DIR"
+    if [ ! -e "$SESSION_FLAG" ]; then
+        : >"$SESSION_FLAG"
+        chmod a+w "$SESSION_FLAG" 2>/dev/null || true
+    fi
+}
+
+write_session_reached() {
+    mkdir -p "$RUN_DIR"
+    if date -Iseconds >"$SESSION_FLAG" 2>/dev/null; then
+        :
+    else
+        echo reached >"$SESSION_FLAG" 2>/dev/null || true
+    fi
+    chmod a+w "$SESSION_FLAG" 2>/dev/null || true
+}
+
+watch_strikes_count() {
+    local n=
+    [ -r "$WATCH_STRIKES" ] && n=$(tr -cd '0-9' <"$WATCH_STRIKES")
+    echo "${n:-0}"
+}
+
+watch_clear() {
+    # Reset the boot safety net once the user session is up and the
+    # cutoff for this boot has finished (or we are not trying to cut).
+    session_flag_reached || return 0
+    if [ -e "$WATCH_PENDING" ] && [ ! -e "$WATCH_CUT_DONE" ] && enabled && ! lp_on_ac; then
+        return 0
+    fi
+    rm -f "$WATCH_PENDING" "$WATCH_CUT_DONE" "$WATCH_STRIKES"
+    return 0
+}
+
+watch_cut_done() {
+    mkdir -p "$STATE"
+    : >"$WATCH_CUT_DONE"
+    watch_clear
+}
+
+auto_disable_cutoff() {
+    mkdir -p "$STATE" "$(dirname "$CONF")"
+    echo off >"$CONF"
+    cat >"$WATCH_DISABLED" <<'EOF'
+The NVIDIA GPU cutoff was turned off automatically: it did not finish after the desktop was up on two consecutive boots. That pattern can leave a black screen. Turn it back on from Liberalis Power (GPU tab) when you are ready to try again.
+EOF
+    log "dGPU battery cutoff: automatically OFF after two consecutive boots that did not finish the cutoff after login"
+    remember "auto-disabled: two boots in a row did not finish the cutoff after login"
+    sysctl_ stop liberalis-dgpu-retry.timer >/dev/null 2>&1 || true
+    sysctl_ stop liberalis-dgpu-after-graphical.timer >/dev/null 2>&1 || true
+    if [ -e "$MARK" ] || [ "$(attr_get)" = 1 ]; then
+        bring_back --auto || true
+    fi
+    cardwire_restore
+    rm -f "$WATCH_PENDING" "$WATCH_CUT_DONE" "$WATCH_STRIKES"
+}
+
+boot_watch_begin() {
+    # At boot: if the previous boot never cleared the marker, count a
+    # strike. Two consecutive uncleared boots auto-disable the cutoff.
+    local n=0
+    mkdir -p "$STATE"
+    prepare_session_flag
+    rm -f "$WATCH_CUT_DONE"
+    if [ -e "$WATCH_PENDING" ]; then
+        n=$(watch_strikes_count)
+        n=$((n + 1))
+        echo "$n" >"$WATCH_STRIKES"
+        log "previous boot did not finish the dGPU cutoff after the desktop session was up (strike $n of 2)"
+        rm -f "$WATCH_PENDING"
+        if [ "$n" -ge 2 ]; then
+            auto_disable_cutoff
+            return 1
+        fi
+    fi
+    if enabled && ! lp_on_ac; then
+        : >"$WATCH_PENDING"
+    fi
+    return 0
+}
+
+enabled() { [ "$(head -n 1 "$CONF" 2>/dev/null)" = on ]; }
+
+attr_path() {  # the dgpu_disable file, or nothing
+    local p
+    for p in "$LP_SYS"/class/firmware-attributes/*/attributes/dgpu_disable/current_value \
+             "$LP_SYS/devices/platform/asus-nb-wmi/dgpu_disable"; do
+        [ -e "$p" ] && { printf '%s' "$p"; return 0; }
+    done
+    return 1
+}
+attr_get() { local p; p=$(attr_path) && cat "$p" 2>/dev/null; }
+ASUSD_WAITED=0; ATTR_SKIPPED=0
+attr_set() {  # 0|1 -> verified; 0 retries with backoff, 1 is written once (ATTR_SKIPPED=1: not written)
+    local p v try=0 delay=1
+    ASUSD_WAITED=0; ATTR_SKIPPED=0
+    # Tests only: fail the next dgpu_disable=1 write once (no retry; restore must still work).
+    if [ "$1" = 1 ] && [ -e "$STATE/fail-attr-set" ]; then
+        rm -f "$STATE/fail-attr-set"
+        return 1
+    fi
+    if ! wait_asusd; then
+        [ "$1" = 1 ] && ATTR_SKIPPED=1
+        return 1
+    fi
+    if [ "$1" = 1 ] && [ "$ASUSD_WAITED" = 1 ]; then
+        # (L1) asusd restarted after the final holder check: that check is
+        # out of date. Write nothing now; the caller undoes and retries.
+        log "asusd.service restarted right before the write; not writing dgpu_disable=1 now"
+        ATTR_SKIPPED=1
+        return 1
+    fi
+    p=$(attr_path) || return 1
+    ATTR_WRITE_ERR=0
+    # V1.2.6 (H3): dgpu_disable=1 is written once. On the G14 an error means
+    # the firmware's eject did not finish within its 15 s wait (WAT1): a
+    # second write only queues another eject behind a stuck one.
+    if [ "$1" = 1 ]; then
+        if { printf '1\n' >"$p"; } 2>/dev/null; then
+            v=$(cat "$p" 2>/dev/null)
+            [ "$v" = 1 ] && return 0
+            log "asus_armoury: dgpu_disable wrote but reads back as ${v:-empty}"
+            return 1
+        fi
+        ATTR_WRITE_ERR=1
+        v=$(cat "$p" 2>/dev/null)
+        log "asus_armoury: Failed to set dgpu_disable=1 (the firmware eject did not finish in time; now: ${v:-empty})"
+        [ "$v" = 1 ]
+        return $?
+    fi
+    # Tests only: LIBERALIS_DGPU_TEST_FAIL_ZERO=1: the 0 write fails (value stays).
+    if [ "$1" = 0 ] && [ -n "$TESTING" ] && [ "${LIBERALIS_DGPU_TEST_FAIL_ZERO:-}" = 1 ]; then
+        log "asus_armoury: Failed to set dgpu_disable=0"
+        return 1
+    fi
+    # Tests only: LIBERALIS_DGPU_TEST_ZERO_ERR=1: the 0 write takes but reports
+    # an error (the 23:10 field failure: the firmware's 20 s wait for the GPU ran out).
+    if [ "$1" = 0 ] && [ -n "$TESTING" ] && [ "${LIBERALIS_DGPU_TEST_ZERO_ERR:-}" = 1 ]; then
+        printf '0\n' >"$p"; ATTR_WRITE_ERR=1
+        log "asus_armoury: Failed to set dgpu_disable=0"
+        log "dgpu_disable is 0 after a write error; treating the write as successful"
+        return 0
+    fi
+    while [ "$try" -lt 3 ]; do
+        if printf '%s\n' "$1" >"$p" 2>/dev/null; then
+            v=$(cat "$p" 2>/dev/null)
+            [ "$v" = "$1" ] && return 0
+            log "asus_armoury: dgpu_disable wrote but reads back as ${v:-empty}"
+        else
+            log "asus_armoury: Failed to set dgpu_disable=$1"
+            ATTR_WRITE_ERR=1
+            # V1.2.5: on the G14 the write reports an error (after ~16 s) even
+            # though the value took. Read back now instead of retrying.
+            v=$(cat "$p" 2>/dev/null)
+            if [ "$v" = "$1" ]; then
+                log "dgpu_disable is $1 after a write error; treating the write as successful"
+                return 0
+            fi
+        fi
+        try=$((try + 1))
+        [ "$try" -ge 3 ] && break
+        log "retrying the firmware write in ${delay}s (attempt $((try + 1))/3)"
+        if [ -z "$TESTING" ]; then sleep "$delay"; fi
+        delay=$((delay * 2))
+        if ! wait_asusd; then return 1; fi
+    done
+    # The sysfs write can return an error even after the value has taken
+    # (V1.2.3 reported "restore FAILED: dgpu_disable stays 0" and skipped the rescan).
+    v=$(cat "$p" 2>/dev/null)
+    if [ "$v" = "$1" ]; then
+        log "dgpu_disable is $1 after a write error; treating the write as successful"
+        return 0
+    fi
+    return 1
+}
+
+stuck_half_state() {  # firmware says off, but the NVIDIA GPU is still on the PCI bus
+    [ "$(attr_get)" = 1 ] && [ -n "$(nvidia_gpus)" ]
+}
+mux_mode() {  # 0 = dGPU only (MUX), 1 = hybrid, empty = no MUX switch
+    local p
+    for p in "$LP_SYS"/class/firmware-attributes/*/attributes/gpu_mux_mode/current_value \
+             "$LP_SYS/devices/platform/asus-nb-wmi/gpu_mux_mode"; do
+        [ -e "$p" ] && { cat "$p" 2>/dev/null; return 0; }
+    done
+}
+
+nvidia_gpus() {  # PCI dirs of NVIDIA display controllers (class 0x03xxxx)
+    local d
+    for d in "$LP_SYS"/bus/pci/devices/*; do
+        [ "$(cat "$d/vendor" 2>/dev/null)" = 0x10de ] || continue
+        case "$(cat "$d/class" 2>/dev/null)" in 0x03*) printf '%s\n' "$d" ;; esac
+    done
+}
+
+root_port() {  # PCI address of the root port above the NVIDIA GPU
+    local p=${LIBERALIS_DGPU_ROOT_PORT:-}
+    [ -n "$p" ] || p=$(head -n 1 "$ROOT_PORT_FILE" 2>/dev/null | tr -cd '0-9a-f:.')
+    [ -n "$p" ] || p=$(lp_conf_get DGPU_ROOT_PORT 0000:00:03.1)
+    printf '%s' "$p"
+}
+save_root_port() {  # <GPU PCI dir>: remember its parent bridge before the GPU leaves the bus
+    local parent
+    parent=$(basename "$(dirname "$(readlink -f "$1" 2>/dev/null)")" 2>/dev/null)
+    case "$parent" in
+        [0-9a-f][0-9a-f][0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f].[0-7])
+            mkdir -p "$STATE"; printf '%s\n' "$parent" >"$ROOT_PORT_FILE" ;;
+    esac
+}
+# V1.2.5: rescan only the GPU's root port, in the background, and give up
+# after RESCAN_TIMEOUT seconds. A global /sys/bus/pci/rescan written while
+# the firmware was still hot-adding the GPU hung in the kernel on the G14
+# (unkillable, even by SIGKILL), which froze restore and shutdown.
+# Returns 0 = rescan finished, 1 = no rescan file, 3 = still running (hung).
+RESCAN_HUNG=0
+PORT_HUNG=0
+FB_GPU=""
+rescan() {
+    local port f pid i=0 t=${LIBERALIS_DGPU_RESCAN_TIMEOUT:-10}
+    port=$(root_port)
+    f="$LP_SYS/bus/pci/devices/$port/rescan"
+    if [ -n "$TESTING" ]; then
+        [ -n "${LIBERALIS_DGPU_TEST_RESCAN:-}" ] || return 0
+        ( LIBERALIS_DGPU_RESCAN_PORT="$port" "$LIBERALIS_DGPU_TEST_RESCAN" ) 9>&- >/dev/null 2>&1 </dev/null &
+    else
+        if [ ! -e "$f" ]; then
+            if [ -e "$LP_SYS/bus/pci/devices/$port" ] || [ ! -e "$LP_SYS/bus/pci/rescan" ]; then
+                log "no rescan file for root port $port"
+                return 1
+            fi
+            # Root port unknown on this machine: fall back to the bus-wide rescan.
+            f="$LP_SYS/bus/pci/rescan"
+        fi
+        # 9>&-: a rescan stuck in the kernel must not keep the cutoff lock (C2).
+        ( echo 1 >"$f" ) 9>&- >/dev/null 2>&1 </dev/null &
+    fi
+    pid=$!
+    while kill -0 "$pid" 2>/dev/null; do
+        if [ "$i" -ge $((t * 10)) ]; then
+            log "PCI rescan of $port did not finish within ${t}s (stuck in the kernel); not rescanning again"
+            RESCAN_HUNG=1
+            disown "$pid" 2>/dev/null || true
+            return 3
+        fi
+        sleep 0.1; i=$((i + 1))
+    done
+    wait "$pid" 2>/dev/null || true
+    return 0
+}
+
+# ---- Root-port wake: restore fallback (V1.2.6, field failure 23:10) ------------
+# The kernel owns the GPU slot (native PCIe hot-plug, _OSC). acpiphp still
+# answers the firmware's Bus Check after dgpu_disable=0, but PEGP._STA reads the
+# root port's link-disable bit (set by PG00._OFF during the cut) and says
+# "absent", so nothing is powered (pass 7, DSDT). With no device below it, the
+# root port runtime-suspends to D3cold right after a cut and the kernel counts
+# PG00 as off. The rail comes back only when something runtime-resumes the
+# port: the kernel then evaluates PG00._ON, which powers the GPU only once the
+# 0 write has cleared the firmware's "GPU off" flag (UMFG). The 21:39 and 21:44
+# restores worked because something (Steam's GPU probe at 21:44) woke the port
+# within the firmware's 20 s wait; at 23:10 nothing did.
+# DGPU_PORT_WAKE=0 in power.conf turns all of this off (old behaviour).
+port_wake_on() { [ "$(lp_conf_get DGPU_PORT_WAKE 1)" = 1 ]; }
+port_dir() { printf '%s' "$LP_SYS/bus/pci/devices/$(root_port)"; }
+port_rt() { cat "$(port_dir)/power/runtime_status" 2>/dev/null || echo unknown; }
+port_wait_rt() {  # <state> <seconds>
+    local i=0 n=$(( $2 * 10 ))
+    [ -n "$TESTING" ] && n=0
+    while [ "$(port_rt)" != "$1" ]; do
+        [ "$i" -ge "$n" ] && return 1
+        sleep 0.1; i=$((i + 1))
+    done
+    return 0
+}
+test_port_kernel() {  # tests only: what the kernel and the firmware do on a power/control write
+    local s prev d
+    [ -n "$TESTING" ] && [ "${LIBERALIS_DGPU_TEST_PORT_KERNEL:-}" = 1 ] || return 0
+    s="$(port_dir)/power/runtime_status"
+    prev=$(cat "$s" 2>/dev/null)
+    case "$1" in
+        on)
+            echo active >"$s"
+            # Resume from D3cold runs PG00._ON; it only works once UMFG=0 (after the 0 write).
+            # LIBERALIS_DGPU_TEST_PORT_FIRST_NOOP=1: the first wake comes too early (UMFG still 1): _ON does nothing.
+            if [ "$prev" = suspended ] && [ "${LIBERALIS_DGPU_TEST_PORT_FIRST_NOOP:-}" = 1 ] && [ ! -e "$RUN_DIR/test-port-noop" ]; then
+                : >"$RUN_DIR/test-port-noop"
+            elif [ "$prev" = suspended ] && [ "$(attr_get)" = 0 ] && [ "${LIBERALIS_DGPU_TEST_PORT_NO_POWER:-}" != 1 ]; then
+                d=$(rail_dir) && echo 1 >"$d/status"
+                if [ "${LIBERALIS_DGPU_TEST_PORT_NO_LINKUP:-}" != 1 ] && [ -n "${LIBERALIS_DGPU_TEST_RESCAN:-}" ]; then
+                    ( LIBERALIS_DGPU_RESCAN_PORT=hotadd "$LIBERALIS_DGPU_TEST_RESCAN" ) >/dev/null 2>&1 </dev/null || true
+                fi
+            fi
+            ;;
+        auto)
+            if [ -z "$(nvidia_gpus | head -n 1)" ] && [ "${LIBERALIS_DGPU_TEST_PORT_STAYS_ON:-}" != 1 ]; then
+                echo suspended >"$s"
+            fi
+            ;;
+    esac
+    return 0
+}
+port_control_write() {  # on|auto: bounded (a resume stuck in AML must not hang us); 3 = stuck
+    local c pid i=0 t=${LIBERALIS_DGPU_PORT_TIMEOUT:-10}
+    c="$(port_dir)/power/control"
+    [ -e "$c" ] || return 1
+    if [ -n "$TESTING" ]; then
+        printf '%s\n' "$1" >"$c"
+        test_port_kernel "$1"
+        return 0
+    fi
+    ( echo "$1" >"$c" ) 9>&- >/dev/null 2>&1 </dev/null &
+    pid=$!
+    while kill -0 "$pid" 2>/dev/null; do
+        if [ "$i" -ge $((t * 10)) ]; then
+            log "root port $(root_port): power/control=$1 did not finish within ${t}s (stuck in the kernel)"
+            PORT_HUNG=1
+            disown "$pid" 2>/dev/null || true
+            return 3
+        fi
+        sleep 0.1; i=$((i + 1))
+    done
+    wait "$pid" 2>/dev/null || true
+    return 0
+}
+port_save() {  # remember the root port's power/control once (port_release puts it back)
+    local c
+    c="$(port_dir)/power/control"
+    [ -e "$c" ] || return 1
+    [ -s "$PORT_SAVED" ] && return 0
+    mkdir -p "$RUN_DIR" 2>/dev/null || true
+    cat "$c" >"$PORT_SAVED" 2>/dev/null || true
+}
+port_settle() {  # before a wake: let the empty root port runtime-suspend (the kernel then counts PG00 off)
+    port_save || return 0
+    [ "$(port_rt)" = suspended ] && return 0
+    port_control_write auto || return 0
+    port_wait_rt suspended "${LIBERALIS_DGPU_PORT_SETTLE:-3}" && return 0
+    log "root port $(root_port) stays $(port_rt) with power/control=auto (something keeps it awake)"
+    return 1
+}
+port_release() {  # put the saved power/control back (normally "auto")
+    local c v
+    [ -s "$PORT_SAVED" ] || return 0
+    v=$(head -n 1 "$PORT_SAVED" 2>/dev/null); rm -f "$PORT_SAVED"
+    case "$v" in on|auto) ;; *) v=auto ;; esac
+    c="$(port_dir)/power/control"
+    [ -e "$c" ] || return 0
+    [ "$(cat "$c" 2>/dev/null)" = "$v" ] && return 0
+    if [ "${TRAP_FAST:-0}" = 1 ] && [ -z "$TESTING" ]; then
+        ( echo "$v" >"$c" ) 9>&- >/dev/null 2>&1 </dev/null &
+        return 0
+    fi
+    port_control_write "$v" || true
+}
+restore_write0() {  # [--no-wake]: dgpu_disable=0, waking the root port while the firmware waits for the GPU
+    local wp="" rc c d i=0 wake=1
+    c="$(port_dir)/power/control"
+    # (pass 6, M-2) --no-wake: shutdown only saves 0 for the next boot; a GPU
+    # hot-add and nvidia probe racing device_shutdown() helps nobody.
+    [ "${1:-}" = --no-wake ] && wake=0
+    # (pass 6, L-1) PORT_HUNG is per run; a stuck port write from an earlier run
+    # shows on a task stack. (pass 7, M-2) Two scans 3 s apart: TuneD writes
+    # power/control of many devices on the profile switch right before this, and
+    # such a write may be in state D for a moment.
+    if [ "$wake" = 1 ] && port_wake_on && [ -e "$c" ] && [ -n "$(stuck_kernel_tasks)" ]; then
+        log "not waking root port $(root_port): a kernel task is stuck in PCI hot-plug or power management"
+        wake=0
+    fi
+    if [ "$wake" = 1 ] && port_wake_on && [ -e "$c" ] && [ -z "$(nvidia_gpus | head -n 1)" ] && [ "$PORT_HUNG" != 1 ]; then
+        port_settle || true
+        port_save || true
+        d=${LIBERALIS_DGPU_PORT_WAKE_DELAY:-}
+        [ -n "$d" ] || d=$(lp_conf_get DGPU_PORT_WAKE_DELAY 1)
+        case "$d" in ''|*[!0-9.]*) d=1 ;; esac
+        if [ -n "$TESTING" ]; then
+            wp="test"
+        else
+            # Never before the write: with UMFG=1 PG00._ON does nothing, but the
+            # kernel would still count the rail as on and not run _ON again.
+            log "waking root port $(root_port) ${d}s into the write (the kernel then turns the rail on through PG00._ON)"
+            ( sleep "$d"; echo on >"$c" ) 9>&- >/dev/null 2>&1 </dev/null &
+            wp=$!
+        fi
+    fi
+    attr_set 0; rc=$?
+    if [ "$wp" = test ]; then
+        port_control_write on || true
+    elif [ -n "$wp" ]; then
+        while kill -0 "$wp" 2>/dev/null; do
+            if [ "$i" -ge 100 ]; then
+                log "root port wake did not finish within 10s after the write (stuck in the kernel)"
+                PORT_HUNG=1
+                disown "$wp" 2>/dev/null || true
+                break
+            fi
+            sleep 0.1; i=$((i + 1))
+        done
+        [ "$PORT_HUNG" = 1 ] || wait "$wp" 2>/dev/null || true
+    fi
+    [ -n "$wp" ] && log "root port $(root_port): $(port_rt), power rail $(rail_state)"
+    return $rc
+}
+
+# V1.2.6.3: early shutdown persist (liberalis-dgpu-pre-shutdown.service).
+# RUN_DIR is tmpfs, so a stale flag cannot survive a reboot.
+PRE_SHUTDOWN_INFLIGHT="$RUN_DIR/pre-shutdown-inflight"
+pre_shutdown_write_inflight() {  # 0 = a pre-shutdown 0-write may still be in the kernel
+    local pid t
+    [ -e "$PRE_SHUTDOWN_INFLIGHT" ] || return 1
+    pid=$(head -n 1 "$PRE_SHUTDOWN_INFLIGHT" 2>/dev/null || true)
+    if [ -n "$pid" ] && [ -d "$PROC/$pid" ]; then
+        log "shutdown: a pre-shutdown dgpu_disable write is still in the kernel (pid $pid); not starting a second write"
+        return 0
+    fi
+    # L-2: any persistent hot-plug/PM D-state task (even unrelated) skips
+    # the late write; name it so a skipped write is explainable later.
+    t=$(stuck_kernel_tasks | tr '\n' ' ' | sed 's/ $//')
+    if [ -n "$t" ]; then
+        log "shutdown: a kernel task is still in PCI hot-plug or power management ($t); not starting a second dgpu_disable write"
+        return 0
+    fi
+    rm -f "$PRE_SHUTDOWN_INFLIGHT"
+    return 1
+}
+pre_shutdown_wait_driver() {  # <PCI dir>: wait for nvidia to bind; never starts services
+    local gpu=$1 i=0 w=${LIBERALIS_DGPU_PRE_SHUTDOWN_DRIVER_WAIT:-}
+    if [ -z "$w" ]; then if [ -n "$TESTING" ]; then w=0; else w=8; fi; fi
+    if nv_driver_ready "$gpu"; then
+        log "pre-shutdown: NVIDIA driver is already bound at ${gpu##*/} (no service start)"
+        return 0
+    fi
+    while ! nv_driver_ready "$gpu"; do
+        if [ "$i" -ge "$w" ]; then
+            log "pre-shutdown: NVIDIA driver not bound after ${w}s at ${gpu##*/}; going on (no service start, no rescan)"
+            return 0
+        fi
+        sleep 1; i=$((i + 1))
+    done
+    log "pre-shutdown: NVIDIA driver bound at ${gpu##*/} (no service start)"
+    return 0
+}
+persist_zero_early() {  # pre-shutdown only: write 0 WITH wake; no rescan, no nvidia/cardwired start
+    local v wrc gpu
+    v=$(attr_get) || { log "pre-shutdown: no dgpu_disable switch; nothing to do"; return 0; }
+    if [ "$v" = 0 ]; then
+        log "pre-shutdown: dgpu_disable is already 0; nothing to write"
+        rm -f "$MARK"
+        return 0
+    fi
+    if ! wait_asusd; then
+        log "pre-shutdown: asusd is still starting; not writing now (late ExecStop will try)"
+        return 1
+    fi
+    mkdir -p "$RUN_DIR" 2>/dev/null || true
+    printf '%s\n' "$$" >"$PRE_SHUTDOWN_INFLIGHT" 2>/dev/null || true
+    log "pre-shutdown: persisting dgpu_disable=0 with wake"
+    restore_write0; wrc=$?   # WITH wake (no --no-wake)
+    v=$(attr_get)
+    if [ "$v" = 0 ]; then
+        if [ "$wrc" = 0 ]; then
+            log "pre-shutdown: dgpu_disable=0"
+        else
+            log "pre-shutdown: dgpu_disable=0 (write reported an error, value took)"
+        fi
+        rm -f "$MARK"
+        gpu=$(nvidia_gpus | head -n 1)
+        if [ -n "$gpu" ]; then
+            log "pre-shutdown: NVIDIA GPU is back at ${gpu##*/}; waiting briefly for the driver (no service start, no rescan)"
+            pre_shutdown_wait_driver "$gpu"
+        else
+            log "pre-shutdown: GPU not on the bus yet; dgpu_disable=0 is enough for the next boot"
+        fi
+        port_release || true
+        rm -f "$PRE_SHUTDOWN_INFLIGHT"
+        remember "pre-shutdown: dgpu_disable=0"
+        return 0
+    fi
+    log "pre-shutdown: write did not take (now: ${v:-empty}); late ExecStop will try again"
+    port_release || true
+    rm -f "$PRE_SHUTDOWN_INFLIGHT"
+    return 1
+}
+fb_wait_gpu() {  # <seconds>: sets FB_GPU
+    local i=0 n=$1
+    [ -n "$TESTING" ] && n=${LIBERALIS_DGPU_TEST_FB_WAIT:-0}
+    FB_GPU=$(nvidia_gpus | head -n 1)
+    while [ -z "$FB_GPU" ] && [ "$i" -lt "$n" ]; do
+        sleep 1; i=$((i + 1))
+        FB_GPU=$(nvidia_gpus | head -n 1)
+    done
+    [ -n "$FB_GPU" ]
+}
+restore_fallback() {  # GPU not back after dgpu_disable=0. 0 = back (FB_GPU), 1 = not back
+    FB_GPU=""
+    port_wake_on || return 1
+    # (pass 6, L-3) it may have shown up since the last look
+    FB_GPU=$(nvidia_gpus | head -n 1)
+    if [ -n "$FB_GPU" ]; then log "the NVIDIA GPU is back at ${FB_GPU##*/} (no fallback needed)"; return 0; fi
+    [ -e "$(port_dir)/power/control" ] || { log "fallback: no power/control for root port $(root_port)"; return 1; }
+    if [ "$(attr_get)" != 0 ]; then log "fallback skipped: dgpu_disable is not 0"; return 1; fi
+    if [ "$PORT_HUNG" = 1 ] || [ "$RESCAN_HUNG" = 1 ] || [ -n "$(stuck_kernel_tasks)" ]; then   # (pass 7, M-2) persistent only
+        log "fallback skipped: a kernel task is stuck in PCI hot-plug or power management"
+        return 1
+    fi
+    # 1: runtime-PM power cycle of the empty root port (the kernel runs
+    #    PG00._OFF/_ON itself; no rescan, no ACPI calls from us)
+    log "fallback 1: power-cycling root port $(root_port) through runtime PM (no rescan)"
+    port_settle || log "fallback 1: root port did not suspend; waking it anyway"
+    port_control_write on || true
+    [ "$PORT_HUNG" = 1 ] && return 1
+    port_wait_rt active 5 || true
+    if fb_wait_gpu 10; then
+        log "fallback 1: the NVIDIA GPU is back at ${FB_GPU##*/}"
+        return 0
+    fi
+    # 2: one rescan of this root port only, with the rail on and the port awake
+    if [ "$(lp_conf_get DGPU_PORT_RESCAN 1)" = 1 ] && [ "$(port_rt)" = active ] && [ "$(rail_state)" != off ] && [ -z "$(stuck_kernel_tasks)" ]; then
+        log "fallback 2: one PCI rescan of root port $(root_port) only"
+        RESCAN_HUNG=0
+        rescan || true
+        [ "$RESCAN_HUNG" = 1 ] && return 1
+        if fb_wait_gpu 5; then
+            log "fallback 2: the NVIDIA GPU is back at ${FB_GPU##*/}"
+            return 0
+        fi
+    else
+        log "fallback 2 skipped: root port $(port_rt), power rail $(rail_state)"
+    fi
+    return 1
+}
+# (pass 6, M-1) DSDT, WMNB 0x00090020 with IIA1=0: PREC=0, UMAF=0, UMFG=0,
+# GPCE=2, Notify(PEGP, Bus Check), FGA9=1, WAT2 (poll the GPU's vendor ID
+# through ECAM, 200 x 100 ms; on timeout GPCE=0 and return 0 = the error),
+# then the tail that a timeout skips: GPCE=0, Sleep 2 s, wait while EC NVPS=1
+# (set only around PEGP._PS0), EC PWMD=1. No PERST# (REST), PWEN, link
+# disable, _ON/_OFF or L23 step anywhere in the branch (those are only in
+# PG00._ON/_OFF): state only. So the repeat is safe with the GPU bound. It
+# runs with the GPU held awake (power/control=on, through the PCI core and
+# the driver), so WAT2 returns at once and the Bus Check finds PEGP in D0.
+fb_hold_wait() {  # ~10 s after the repeat write (covers _QA9's 6 s); foreground, bounded
+    local w=${LIBERALIS_DGPU_FB_HOLD:-}
+    if [ -z "$w" ]; then if [ -n "$TESTING" ]; then w=0; else w=10; fi; fi
+    log "holding the NVIDIA GPU awake ${w}s more (the firmware's second Bus Check comes ~6 s after the write)"
+    [ "$w" -gt 0 ] 2>/dev/null && sleep "$w"
+    return 0
+}
+attr_write_once() {  # <0|1>: one write and a read-back (no retries)
+    local p v
+    p=$(attr_path) || return 1
+    if [ -n "$TESTING" ] && [ "${LIBERALIS_DGPU_TEST_REPEAT_ERR:-}" = 1 ]; then
+        log "asus_armoury: Failed to set dgpu_disable=$1"; return 1
+    fi
+    if ! { printf '%s\n' "$1" >"$p"; } 2>/dev/null; then
+        v=$(cat "$p" 2>/dev/null)
+        log "asus_armoury: Failed to set dgpu_disable=$1 (now: ${v:-empty})"
+        [ "$v" = "$1" ]
+        return $?
+    fi
+    [ "$(cat "$p" 2>/dev/null)" = "$1" ]
+}
+bounded_write() {  # <sysfs file> <value>: in the background without the lock, at most 10 s (1 = stuck/failed)
+    local pid i=0
+    ( echo "$2" >"$1" ) 9>&- >/dev/null 2>&1 </dev/null &
+    pid=$!
+    while kill -0 "$pid" 2>/dev/null; do
+        if [ "$i" -ge 100 ]; then
+            log "writing $2 to $1 did not finish within 10s (stuck in the kernel)"
+            disown "$pid" 2>/dev/null || true
+            return 1
+        fi
+        sleep 0.1; i=$((i + 1))
+    done
+    wait "$pid"
+}
+fb_finish_firmware() {  # <gpu dir>: the 0 write timed out but the GPU is back: let the firmware finish once
+    local g=${1:-} c old=""
+    [ "${ATTR_WRITE_ERR:-0}" = 1 ] || return 0
+    ATTR_WRITE_ERR=0
+    c="$g/power/control"
+    if [ -n "$g" ] && [ -e "$c" ]; then
+        old=$(cat "$c" 2>/dev/null)
+        if [ "$old" != on ]; then
+            if [ -n "$TESTING" ]; then printf 'on\n' >"$c"
+            elif ! bounded_write "$c" on; then
+                log "could not hold the NVIDIA GPU awake; not repeating the dgpu_disable=0 write"
+                return 0
+            fi
+        fi
+    fi
+    log "writing dgpu_disable=0 once more so the firmware finishes its restore (the first write timed out)"
+    # (pass 7, L-1) one write, no retry loop: each write is another Bus Check and _QA9.
+    attr_write_once 0 || log "the repeat dgpu_disable=0 write reported an error (value: $(attr_get))"
+    ATTR_WRITE_ERR=0
+    # (pass 7, M-1) FGA9=1 makes the EC run _QA9 (Sleep 6 s, then Bus Check)
+    # after WMNB has returned. Keep the GPU awake until that has passed, so
+    # acpiphp never sets PEGP to D0 behind a runtime-suspended GPU's driver.
+    if [ -n "$old" ] && [ "$old" != on ]; then
+        fb_hold_wait
+        if [ -n "$TESTING" ]; then printf '%s\n' "$old" >"$c"
+        else bounded_write "$c" "$old" || true; fi
+    fi
+    return 0
+}
+
+# V1.2.6: no pci_remove any more. Removing the GPU ourselves raced the
+# firmware's eject and, with a holder left, hung in the kernel (D state).
+
+# ---- V1.2.6: the dGPU power rail, stuck kernel tasks, reboot flag -----------------
+rail_dir() {  # sysfs dir of the ACPI power resource POWER_RES, or nothing
+    local d p
+    for d in "$LP_SYS"/bus/acpi/devices/LNXPOWER:*; do
+        [ -e "$d/path" ] || continue
+        p=$(cat "$d/path" 2>/dev/null)
+        [ "${p#\\}" = "$POWER_RES" ] && { printf '%s' "$d"; return 0; }
+    done
+    return 1
+}
+rail_state() {  # on | off | unknown  (sysfs "status" evaluates the resource's _STA)
+    local d v
+    d=$(rail_dir) || { echo unknown; return 0; }
+    v=$(cat "$d/status" 2>/dev/null)
+    case "$v" in
+        0) echo off ;;
+        ''|*[!0-9]*) echo unknown ;;
+        *) echo on ;;
+    esac
+}
+rail_wait() {  # <on|off>: wait up to RAIL_WAIT s for that state; prints the final state
+    local want=$1 i=0 max=${LIBERALIS_DGPU_RAIL_WAIT:-} st
+    [ -n "$max" ] || { if [ -n "$TESTING" ]; then max=0; else max=5; fi; }
+    st=$(rail_state)
+    while [ "$st" != "$want" ] && [ "$st" != unknown ] && [ "$i" -lt "$max" ]; do
+        sleep 1; i=$((i + 1)); st=$(rail_state)
+    done
+    printf '%s' "$st"
+}
+
+# Tasks stuck in the PCI hot-plug path. Seen on the G14 (V1.2.5): kacpi_hotplug
+# in nv_pci_remove_helper (waiting forever for the last GPU user) holds the PCI
+# rescan/remove lock, and every later rescan blocks in rescan_store (state D,
+# unkillable) until reboot. Only root can read /proc/PID/stack.
+# Pass 7 (L-1): also a power/control write or ACPI power-resource step stuck in
+# runtime PM (the root-port wake), and pciehp's own (un)configure. Those count
+# only in state D (see below). rpm_resume alone is left out: any device has it.
+STUCK_PATTERN='nv_pci_remove|acpiphp_disable_and_eject_slot|rescan_store|remove_store|pci_stop_and_remove_bus_device|control_store|acpi_power_on|pciehp_configure_device|pciehp_unconfigure_device'
+stuck_scan() {  # one pass: "comm(pid) fn" per task with a hot-plug frame on its stack
+    local s st pid fn
+    for s in "$PROC"/[0-9]*/stack; do
+        st=$(cat "$s" 2>/dev/null) || continue
+        fn=$(printf '%s\n' "$st" | grep -oE "$STUCK_PATTERN" | head -n 1)
+        [ -n "$fn" ] || continue
+        pid=${s%/stack}; pid=${pid##*/}
+        # V1.2.6 (L6): rescan_store/remove_store also exist outside PCI;
+        # count them only for a task in uninterruptible sleep (D).
+        case "$fn" in
+            rescan_store|remove_store|control_store|acpi_power_on|pciehp_configure_device|pciehp_unconfigure_device)
+                [ "$(task_state "$pid")" = D ] || continue ;;
+        esac
+        printf '%s(%s) %s\n' "$(cat "$PROC/$pid/comm" 2>/dev/null || echo '?')" "$pid" "$fn"
+    done
+}
+task_state() {  # <pid>: one-letter state from /proc/PID/stat (R, S, D, ...)
+    sed -n 's/^.*) \([A-Za-z]\) .*$/\1/p' "$PROC/$1/stat" 2>/dev/null
+}
+hotplug_wedged() {  # a stuck kernel hot-plug task (not just "GPU did not come back")
+    reboot_pending && grep -q '^kernel task stuck in PCI hot-plug' "$REBOOT_FLAG" 2>/dev/null
+}
+stuck_kernel_tasks() {  # tasks that stay in the hot-plug path for 3 s (one pass in tests)
+    local a b
+    a=$(stuck_scan)
+    [ -n "$a" ] || return 0
+    if [ -n "$TESTING" ]; then
+        test_eject_progress
+        if [ -n "${LIBERALIS_DGPU_TEST_TRANSIENT_PID:-}" ]; then
+            # tests only: that task finishes between the two scans (e.g. TuneD's write)
+            rm -rf "${PROC:?}/$LIBERALIS_DGPU_TEST_TRANSIENT_PID"
+        else
+            [ -e "$STATE/test-eject-slow" ] || { printf '%s\n' "$a"; return 0; }
+        fi
+        rm -f "$STATE/test-eject-slow"
+    else
+        sleep 3
+    fi
+    b=$(stuck_scan)
+    [ -n "$b" ] || return 0
+    printf '%s\n' "$a" | grep -Fxf <(printf '%s\n' "$b") || true
+}
+# Tests only (EJECT_SLOW): the eject moves on between the two stuck scans
+# (not stuck); "finish" = it then completes and the GPU stays on the bus.
+test_eject_progress() {
+    [ -e "$STATE/test-eject-slow" ] || return 0
+    if [ "${LIBERALIS_DGPU_TEST_EJECT_SLOW:-}" = finish ]; then
+        rm -rf "$PROC/2701"
+    else
+        printf '[<0>] nv_pci_remove_helper+0x344/0x510 [nvidia]\n[<0>] acpiphp_disable_and_eject_slot+0x18/0xa0\n' >"$PROC/2701/stack"
+    fi
+}
+mark_reboot() {  # <reason>: Liberalis Power shows "reboot recommended" until the next boot
+    mkdir -p "$RUN_DIR" 2>/dev/null || true
+    printf '%s\n' "$1" >"$REBOOT_FLAG" 2>/dev/null || true
+    log "reboot recommended: $1"
+}
+reboot_pending() { [ -e "$REBOOT_FLAG" ]; }
+check_stuck() {  # 0 = something is stuck (flag set, reason logged)
+    local t
+    t=$(stuck_kernel_tasks | tr '\n' ' ' | sed 's/ $//')
+    [ -n "$t" ] || return 1
+    mark_reboot "kernel task stuck in PCI hot-plug: $t; the NVIDIA GPU cannot be cut off or brought back until a reboot. If the screen stays black at the end of the reboot, hold the power button for 10 s"
+    return 0
+}
+# V1.2.6 (M-B): a "reboot recommended" flag clears itself once nothing is in
+# the hot-plug path any more and the GPU matches the firmware switch
+# (on the bus with dgpu_disable=0, gone with 1): a slow eject, or a GPU
+# that came back late, no longer blocks every later cut and restore.
+reboot_flag_recheck() {
+    local v g
+    reboot_pending || return 0
+    [ -z "$(stuck_scan)" ] || return 0
+    v=$(attr_get) || return 0
+    g=$(nvidia_gpus | head -n 1)
+    if { [ "$v" = 0 ] && [ -n "$g" ]; } || { [ "$v" = 1 ] && [ -z "$g" ]; }; then
+        rm -f "$REBOOT_FLAG"
+        log "reboot no longer needed: nothing is stuck in PCI hot-plug and the GPU matches dgpu_disable=$v"
+    fi
+    return 0
+}
+# V1.2.6 (H-A): after any dgpu_disable=1 attempt, nothing may reopen the GPU
+# until no task has a hot-plug frame and the GPU has been on the bus with
+# dgpu_disable=0 for 3 s in a row. "Is it stuck?" (3 s persistence, for the
+# reboot decision) is a different question from "is it safe to reopen?".
+# 0 = safe; 1 = still in the hot-plug path after the wait (REOPEN_WHY);
+# 2 = nothing in hot-plug, but the GPU is not on the bus.
+REOPEN_WHY=""
+reopen_safe_wait() {
+    local w=${LIBERALIS_DGPU_REOPEN_WAIT:-20} i=0 ok=0 t g
+    [ -n "$TESTING" ] && w=0
+    while :; do
+        t=$(stuck_scan | tr '\n' ' ' | sed 's/ $//')
+        g=$(nvidia_gpus | head -n 1)
+        if [ -z "$t" ] && [ -n "$g" ] && [ "$(attr_get)" = 0 ]; then
+            ok=$((ok + 1))
+            { [ -n "$TESTING" ] || [ "$ok" -ge 3 ]; } && return 0
+        else
+            ok=0
+        fi
+        [ "$i" -ge "$w" ] && break
+        sleep 1; i=$((i + 1))
+    done
+    REOPEN_WHY=$t
+    [ -n "$t" ] && return 1
+    return 2
+}
+
+# V1.2.6: the GPU's own nodes. Removing a GPU that any of these is open on
+# waits forever in the NVIDIA driver (nvidiactl/uvm are not per GPU).
+gpu_own_nodes() {
+    local n c r
+    for n in "$DEV"/nvidia[0-9]*; do [ -e "$n" ] && printf '%s\n' "$n"; done
+    while IFS= read -r c; do
+        [ -n "$c" ] || continue
+        [ -e "$DEV/dri/${c##*/}" ] && printf '%s\n' "$DEV/dri/${c##*/}"
+        for r in "$c"/device/drm/renderD*; do
+            [ -e "$r" ] && [ -e "$DEV/dri/${r##*/}" ] && printf '%s\n' "$DEV/dri/${r##*/}"
+        done
+    done < <(nvidia_drm_cards)
+}
+strict_holders() {  # ["comm ..." to skip]: "comm(pid) ..." with the GPU's own nodes open; exit 2 = cannot check
+    local nodes pids p c out=""
+    [ "$STRICT_HOLDERS" = 0 ] && return 0
+    mapfile -t nodes < <(gpu_own_nodes)
+    # (L3) a framebuffer client holds the GPU even with no device nodes.
+    [ "${#nodes[@]}" -gt 0 ] || { out=$(nvidia_fbdev); printf '%s' "${out# }"; return 0; }
+    if command -v "$FUSER" >/dev/null 2>&1; then
+        pids=$("$FUSER" "${nodes[@]}" 2>/dev/null | tr -s ' \t' '\n' | grep -E '^[0-9]+' | tr -cd '0-9\n' | sort -un)
+    elif command -v lsof >/dev/null 2>&1; then
+        pids=$(lsof -t "${nodes[@]}" 2>/dev/null | sort -un)
+    else
+        return 2
+    fi
+    for p in $pids; do
+        [ "$p" = "$$" ] && continue
+        # V1.2.6 (H1): a PID that fuser reports does have the node open,
+        # whatever its name; only a process that has already exited is skipped.
+        [ -d "$PROC/$p" ] || continue
+        c=$(cat "$PROC/$p/comm" 2>/dev/null || echo "?")
+        case " ${1:-} " in *" $c "*) continue ;; esac
+        out="$out $c($p)"
+    done
+    out="$out$(nvidia_fbdev)"
+    printf '%s' "${out# }"
+}
+# V1.2.6 (M3): a kernel framebuffer client on the NVIDIA GPU (nvidia-drm
+# fbdev=1) holds it without any file descriptor, which fuser cannot see.
+nvidia_fbdev() {  # " kernel-fbdev(fbN)" per framebuffer on an NVIDIA device
+    local f
+    for f in "$LP_SYS"/class/graphics/fb[0-9]*; do
+        [ -e "$f/device/vendor" ] || continue
+        [ "$(cat "$f/device/vendor" 2>/dev/null)" = 0x10de ] && printf ' kernel-fbdev(%s)' "${f##*/}"
+    done
+}
+
+# Tests only: LIBERALIS_DGPU_TEST_EJECT_STUCK=1: the eject hangs in the
+# NVIDIA remove (GPU stays on the bus, kacpi_hotplug stuck).
+# Tests only: stand-in for the firmware eject (acpiphp -> _EJ0) after
+# dgpu_disable=1: the GPU functions leave the fake PCI bus and the fake
+# power resource reads 0. LIBERALIS_DGPU_TEST_NO_EJECT=1 = the eject hangs.
+test_firmware_eject() {
+    local d
+    [ -n "$TESTING" ] || return 0
+    [ "${LIBERALIS_DGPU_TEST_NO_EJECT:-}" = 1 ] && return 0
+    if [ "${LIBERALIS_DGPU_TEST_EJECT_STUCK:-}" = 1 ]; then
+        mkdir -p "$PROC/2700"; echo kworker/u96:3+kacpi_hotplug >"$PROC/2700/comm"
+        printf '[<0>] os_delay+0x6c/0x160 [nvidia]\n[<0>] nv_pci_remove_helper+0x344/0x510 [nvidia]\n[<0>] acpiphp_disable_and_eject_slot+0x18/0xa0\n' >"$PROC/2700/stack"
+        return 0
+    fi
+    if [ -n "${LIBERALIS_DGPU_TEST_EJECT_SLOW:-}" ]; then
+        mkdir -p "$PROC/2701"; echo kworker/u96:4+kacpi_hotplug >"$PROC/2701/comm"
+        printf '[<0>] acpi_evaluate_ej0+0x40/0xa0\n[<0>] acpiphp_disable_and_eject_slot+0x18/0xa0\n' >"$PROC/2701/stack"
+        : >"$STATE/test-eject-slow"
+        return 0
+    fi
+    for d in $(nvidia_gpus); do rm -rf "${d%.*}".*; done
+    # LIBERALIS_DGPU_TEST_RAIL_STUCK=1: the GPU leaves the bus but the rail
+    # stays on and kacpi_hotplug is left stuck in the NVIDIA remove.
+    if [ "${LIBERALIS_DGPU_TEST_RAIL_STUCK:-}" = 1 ]; then
+        mkdir -p "$PROC/2700"; echo kworker/u96:3+kacpi_hotplug >"$PROC/2700/comm"
+        printf '[<0>] nv_pci_remove_helper+0x344/0x510 [nvidia]\n[<0>] acpiphp_disable_and_eject_slot+0x18/0xa0\n' >"$PROC/2700/stack"
+        return 0
+    fi
+    d=$(rail_dir) && echo 0 >"$d/status"
+    return 0
+}
+test_firmware_hotadd() {  # after dgpu_disable=0: GPU back, rail on (tests only)
+    local d
+    [ -n "$TESTING" ] || return 0
+    [ "${LIBERALIS_DGPU_TEST_NO_HOTADD:-}" = 1 ] && return 0
+    if [ -n "${LIBERALIS_DGPU_TEST_RESCAN:-}" ]; then
+        ( LIBERALIS_DGPU_RESCAN_PORT=hotadd "$LIBERALIS_DGPU_TEST_RESCAN" ) >/dev/null 2>&1 </dev/null || true
+    fi
+    d=$(rail_dir) && echo 1 >"$d/status"
+    return 0
+}
+
+# ---- busy checks -------------------------------------------------------------
+nvidia_drm_cards() {  # /sys/class/drm/cardN dirs driven by an NVIDIA GPU
+    local c
+    for c in "$LP_SYS"/class/drm/card[0-9]*; do
+        case "${c##*/}" in *-*) continue ;; esac
+        [ "$(cat "$c/device/vendor" 2>/dev/null)" = 0x10de ] && printf '%s\n' "$c"
+    done
+}
+
+lit_nvidia_output() {  # prints the first enabled connector on an NVIDIA card
+    local c o
+    while IFS= read -r c; do
+        [ -n "$c" ] || continue
+        for o in "$LP_SYS"/class/drm/"${c##*/}"-*; do
+            [ -e "$o/enabled" ] || continue
+            # "enabled" (not "status"): reading status would wake the GPU.
+            if [ "$(cat "$o/enabled" 2>/dev/null)" = enabled ]; then printf '%s' "${o##*/}"; return 0; fi
+        done
+    done < <(nvidia_drm_cards)
+    return 1
+}
+
+nvidia_nodes() {  # device nodes that keep the NVIDIA GPU in use
+    local n c r
+    for n in "$DEV"/nvidia[0-9]* "$DEV"/nvidiactl "$DEV"/nvidia-uvm "$DEV"/nvidia-uvm-tools "$DEV"/nvidia-modeset; do
+        [ -e "$n" ] && printf '%s\n' "$n"
+    done
+    # NVIDIA render nodes (the primary cardN node is left out: KWin keeps
+    # every GPU's card node open and copes with the GPU going away).
+    while IFS= read -r c; do
+        [ -n "$c" ] || continue
+        for r in "$c"/device/drm/renderD*; do
+            [ -e "$r" ] && [ -e "$DEV/dri/${r##*/}" ] && printf '%s\n' "$DEV/dri/${r##*/}"
+        done
+    done < <(nvidia_drm_cards)
+}
+
+ignored_holder() {  # <comm>: listed in IGNORE_HOLDERS (comm is cut to 15 characters)
+    local n
+    for n in ${IGNORE_HOLDERS//,/ }; do
+        [ "$1" = "${n:0:15}" ] && return 0
+    done
+    return 1
+}
+
+holders() {  # one line per process on NVIDIA nodes: "app comm(pid)" or "ignored comm(pid)"; exit 2 = cannot check
+    local nodes pids p c
+    mapfile -t nodes < <(nvidia_nodes)
+    [ "${#nodes[@]}" -gt 0 ] || return 0
+    if command -v "$FUSER" >/dev/null 2>&1; then
+        pids=$("$FUSER" "${nodes[@]}" 2>/dev/null | tr -s ' \t' '\n' | grep -E '^[0-9]+' | tr -cd '0-9\n' | sort -un)
+    elif command -v lsof >/dev/null 2>&1; then
+        pids=$(lsof -t "${nodes[@]}" 2>/dev/null | sort -un)
+    elif command -v nvidia-smi >/dev/null 2>&1; then
+        pids=$(nvidia-smi --query-compute-apps=pid --format=csv,noheader 2>/dev/null | tr -cd '0-9\n' | sort -un)
+    else
+        return 2
+    fi
+    for p in $pids; do
+        [ -d "$PROC/$p" ] || continue   # exited since fuser looked
+        c=$(cat "$PROC/$p/comm" 2>/dev/null || echo "?")
+        # cardwired that we have already stopped can linger briefly in fuser;
+        # do not treat it as a holder (and do not block the cutoff).
+        if [ "$c" = cardwired ] && ! cw_running; then continue; fi
+        if ignored_holder "$c"; then printf 'ignored %s(%s)\n' "$c" "$p"; else printf 'app %s(%s)\n' "$c" "$p"; fi
+    done
+}
+
+app_holders() {  # "comm(pid) ..." of real apps only; exit 2 = cannot check
+    local out rc
+    out=$(holders); rc=$?
+    [ "$rc" -eq 2 ] && return 2
+    printf '%s\n' "$out" | sed -n 's/^app //p' | tr '\n' ' ' | sed 's/ $//'
+}
+
+runtime_suspended() {  # <PCI dir>: runtime-suspended now (one read; V1.2.6 L5: no 15 s wait, it only logs)
+    local d=$1 st
+    [ -e "$d/driver" ] || return 0
+    st=$(cat "$d/power/runtime_status" 2>/dev/null || echo unknown)
+    case "$st" in suspended|unsupported) return 0 ;; esac
+    return 1
+}
+
+# V1.2.6 (pass 3, M2): a cut that fails after dgpu_disable=1 was written
+# is retried at most twice per boot; then it waits for a plug cycle or a
+# reboot instead of another risky firmware eject every 3 minutes.
+max_cut_fails() { printf '%s' "${LIBERALIS_DGPU_MAX_FAILS:-2}"; }
+cut_fail_count() { local n; n=$(head -n 1 "$CUT_FAILS" 2>/dev/null | tr -cd '0-9'); printf '%s' "${n:-0}"; }
+cut_fails_reset() { rm -f "$CUT_FAILS"; }
+cut_fails_exceeded() { [ "$(cut_fail_count)" -ge "$(max_cut_fails)" ]; }
+fails_text() { case "$1" in 1) echo once ;; 2) echo twice ;; *) echo "$1 times" ;; esac; }   # (pass 4, L-3)
+# (pass 4, M-2) every failure after the write counts, also the ones that set
+# "reboot recommended" (that flag can clear itself later). --no-retry: count
+# only (the caller already decided what comes next).
+cut_failed_after_write() {  # <reason> [--no-retry]: count it; retry later, or stop after the limit
+    local n m
+    n=$(( $(cut_fail_count) + 1 )); m=$(max_cut_fails)
+    mkdir -p "$RUN_DIR" 2>/dev/null || true
+    printf '%s\n' "$n" >"$CUT_FAILS" 2>/dev/null || true
+    if [ "$n" -ge "$m" ]; then
+        log "the cut failed $(fails_text "$n") this boot ($1); not retrying automatically. It is retried after the next reboot or plug cycle"
+        if [ "${2:-}" = --no-retry ] && [ -s "$LAST" ]; then
+            # (pass 5, L-A) keep the real reason the caller just wrote
+            remember "$(cut -d' ' -f3- "$LAST" | head -n 1); the cut failed $(fails_text "$n") this boot, retried after next reboot or plug cycle"
+        else
+            remember "the cut failed $(fails_text "$n") this boot; retried after next reboot or plug cycle"
+        fi
+        sysctl_ stop liberalis-dgpu-retry.timer >/dev/null 2>&1 || true
+        return 0
+    fi
+    [ "${2:-}" = --no-retry ] && return 0
+    retry_later "$1 (failed cut $n of $m this boot)"
+}
+
+# V1.2.6 (pass 3, M1): the PCI device appears a moment before the NVIDIA
+# driver has bound and set the GPU up; nvidia-powerd started in that gap
+# exits cleanly ("Failed to get attached GPU ID's") and is not restarted.
+# (pass 4, L-2) /dev/nvidia0 is a static node that survives the eject, so
+# it proves nothing; the driver creates /proc/driver/nvidia/gpus/<addr>
+# when it has probed the GPU.
+nv_driver_ready() {  # <PCI dir>: bound to nvidia and probed by it
+    local l
+    [ -n "$1" ] || return 1
+    # Tests only: the fake bus's plain "driver" dir stands for a probed GPU.
+    [ -n "$TESTING" ] && [ -d "$1/driver" ] && [ ! -L "$1/driver" ] && return 0
+    l=$(readlink "$1/driver" 2>/dev/null)
+    case "$l" in */nvidia) [ -d "$PROC/driver/nvidia/gpus/${1##*/}" ] ;; *) return 1 ;; esac
+}
+NV_STARTED_AT=0
+# (pass 4, M-1) always waits for the driver, also when we stopped nothing:
+# Cardwire's Integrated mode stops nvidia-powerd itself, and cardwired
+# (restarted right after this) starts it again when it switches to Hybrid.
+start_nv_services_when_ready() {  # <PCI dir>: wait for the driver, then start what we stopped
+    local gpu=$1 i=0 w=${LIBERALIS_DGPU_DRIVER_WAIT:-}
+    if [ -z "$w" ]; then if [ -n "$TESTING" ]; then w=0; else w=10; fi; fi
+    while ! nv_driver_ready "$gpu"; do
+        if [ "$i" -ge "$w" ]; then
+            log "the NVIDIA driver is not ready after ${w}s (driver: $(readlink "$gpu/driver" 2>/dev/null || echo none), /proc/driver/nvidia/gpus/${gpu##*/}: $([ -d "$PROC/driver/nvidia/gpus/${gpu##*/}" ] && echo yes || echo no)); going on anyway"
+            break
+        fi
+        sleep 1; i=$((i + 1))
+    done
+    NV_STARTED_AT=$(date +%s)
+    [ -s "$STOPPED" ] && start_nv_services
+    return 0
+}
+powerd_enabled() {
+    if [ -n "$TESTING" ]; then [ "${LIBERALIS_DGPU_TEST_POWERD_ENABLED:-1}" = 1 ]; return $?; fi
+    systemctl is-enabled -q nvidia-powerd.service 2>/dev/null
+}
+powerd_active() {
+    if [ -n "$TESTING" ]; then [ "${LIBERALIS_DGPU_TEST_POWERD:-active}" = active ]; return $?; fi
+    systemctl is-active -q nvidia-powerd.service 2>/dev/null
+}
+nv_powerd_recheck() {  # ~5 s after the GPU services (ours or cardwired's) started: start nvidia-powerd once more if it exited
+    local w=${LIBERALIS_DGPU_POWERD_RECHECK:-}
+    [ "$NV_STARTED_AT" -gt 0 ] 2>/dev/null || return 0
+    # (pass 4, M-1) whenever the unit is enabled; not right before a suspend.
+    # (pass 5, L-C) not at boot either: cardwired starts powerd before anyone logs in.
+    if [ "${CMD:-}" = sleep-pre ] || [ "${CMD:-}" = boot ] || ! powerd_enabled; then NV_STARTED_AT=0; return 0; fi
+    if [ -z "$w" ]; then if [ -n "$TESTING" ]; then w=0; else w=5; fi; fi
+    # (pass 5, L-B) count from now, not from NV_STARTED_AT: we run right after
+    # cardwire_back, and cardwired (re)starts powerd in there.
+    [ "$w" -gt 0 ] && sleep "$w"
+    NV_STARTED_AT=0
+    powerd_active && return 0
+    log "nvidia-powerd exited right after the start; starting it once more"
+    sysctl_ start --no-block nvidia-powerd.service >/dev/null 2>&1 || true
+}
+
+retry_later() {  # <reason>
+    log "dGPU cutoff waiting: $1; trying again in 3 minutes and on the next plug/unplug"
+    remember "waiting: $1"
+    sysctl_ restart --no-block liberalis-dgpu-retry.timer >/dev/null 2>&1 || true
+}
+
+# Tests only: a stopped service's process exits (its fake /proc entry goes).
+# LIBERALIS_DGPU_TEST_RESPAWN=1: it is started again at once (another tool).
+test_service_exit() {  # <comm>...
+    local d c n
+    [ -n "$TESTING" ] || return 0
+    [ "${LIBERALIS_DGPU_TEST_RESPAWN:-}" = 1 ] && return 0
+    for d in "$PROC"/[0-9]*; do
+        c=$(cat "$d/comm" 2>/dev/null) || continue
+        for n in "$@"; do [ "$c" = "$n" ] && rm -rf "$d"; done
+    done
+    return 0
+}
+
+stop_nv_services() {
+    local u
+    test_service_exit nvidia-powerd nvidia-persiste
+    mkdir -p "$RUN_DIR" 2>/dev/null || true
+    for u in $NV_SERVICES; do
+        if [ -z "$TESTING" ] && systemctl is-active -q "$u" 2>/dev/null; then
+            # (L4) recorded first: a stop that times out is still started again.
+            printf '%s\n' "$u" >>"$STOPPED"
+            timeout 30 systemctl stop "$u" 2>/dev/null || log "WARNING stopping $u timed out"
+        fi
+    done
+}
+start_nv_services() {
+    local u
+    [ -r "$STOPPED" ] || return 0
+    while IFS= read -r u; do
+        [ -n "$u" ] && sysctl_ start --no-block "$u" >/dev/null 2>&1
+    done <"$STOPPED"
+    rm -f "$STOPPED"
+}
+
+# ---- cardwired stop/start (so the firmware can power the GPU off) ----------
+# kwin_wayland / nvidia-powerd / nvidia-persistenced stay on the ignore list
+# (DGPU_IGNORE_HOLDERS): they do not block the cutoff as "apps". cardwired is
+# also ignored as an app, but it keeps /dev/nvidia* open once it is running,
+# and the firmware then refuses dgpu_disable=1. So we stop it, write the
+# switch, wait until the GPU has left the bus, then start it again.
+cardwired_holds() {
+    # grep without -q: with pipefail, grep -q exits at the first match and the
+    # rest of `holders` can get SIGPIPE, which would make this return false
+    # whenever cardwired is not the only holder.
+    holders | grep 'cardwired(' >/dev/null
+}
+
+stop_cardwired() {
+    mkdir -p "$STATE" "$RUN_DIR" 2>/dev/null || true
+    if [ -n "$TESTING" ]; then
+        : >"$CW_STOPPED"
+        test_service_exit cardwired
+        log "stopping cardwired.service so it releases the NVIDIA device nodes"
+        log "cardwired.service stopped"
+        return 0
+    fi
+    if ! systemctl is-active -q cardwired.service 2>/dev/null && ! cardwired_holds; then
+        return 0
+    fi
+    log "stopping cardwired.service so it releases the NVIDIA device nodes"
+    if timeout 30 systemctl stop cardwired.service 2>/dev/null; then
+        : >"$CW_STOPPED"
+        log "cardwired.service stopped"
+        return 0
+    fi
+    log "WARNING could not stop cardwired.service"
+    return 1
+}
+
+wait_cardwired_released() {  # until fuser no longer shows cardwired, or SETTLE seconds
+    local i=0 max=$SETTLE
+    while cardwired_holds; do
+        if [ -n "$TESTING" ] || [ "$i" -ge "$max" ]; then return 1; fi
+        sleep 1; i=$((i + 1))
+    done
+    return 0
+}
+
+start_cardwired() {
+    if [ ! -e "$CW_STOPPED" ]; then
+        return 0
+    fi
+    if hotplug_wedged; then
+        log "not starting cardwired.service: a kernel task is stuck in PCI hot-plug (it starts again at the next boot)"
+        return 0
+    fi
+    if stuck_half_state; then
+        # (pass 4, L-1) state-based: dgpu_disable=1 with the GPU still on the
+        # bus; ends by itself once a 0 write succeeds (or the eject finishes).
+        log "not starting cardwired.service: the firmware still has the GPU switched off (dgpu_disable=1)"
+        return 0
+    fi
+    if [ -n "$TESTING" ]; then
+        rm -f "$CW_STOPPED"
+        log "starting cardwired.service again"
+        return 0
+    fi
+    log "starting cardwired.service again"
+    if [ "$TRAP_FAST" = 1 ]; then
+        timeout 5 systemctl start --no-block cardwired.service >/dev/null 2>&1 || true
+    else
+        timeout 30 systemctl start cardwired.service >/dev/null 2>&1 || true
+    fi
+    rm -f "$CW_STOPPED"
+    wait_cardwired_up
+}
+
+wait_cardwired_up() {  # after start/restart, until the daemon answers (or 10 s)
+    local i=0 max=10
+    if [ -n "$TESTING" ]; then return 0; fi
+    [ "$TRAP_FAST" = 1 ] && max=5
+    while ! cw_running && [ "$i" -lt "$max" ]; do sleep 1; i=$((i + 1)); done
+    if cw_running; then
+        log "cardwired.service is up"
+        return 0
+    fi
+    log "WARNING cardwired.service did not come back; start it with: systemctl start cardwired.service"
+    return 1
+}
+
+# After the GPU is back on the PCI bus: restart cardwired so it sees the
+# GPU, and wait until it is actually running before we talk to it (a
+# try-restart that is still in progress used to make the next step think
+# Cardwire was not running, and left it racing the next unplug).
+cw_why() {  # field 23:10: the old build said "now that the GPU is back" after a failed restore
+    if [ -n "$(nvidia_gpus | head -n 1)" ]; then
+        printf 'now that the NVIDIA GPU is back on the PCI bus'
+    else
+        printf '(the NVIDIA GPU is not on the PCI bus; Cardwire runs on the integrated GPU)'
+    fi
+}
+restart_cardwired_after_gpu() {
+    if stuck_half_state; then   # (pass 4, L-1)
+        log "not starting cardwired.service: the firmware still has the GPU switched off (dgpu_disable=1)"
+        return 0
+    fi
+    if [ -n "$TESTING" ]; then
+        if [ -e "$CW_STOPPED" ] || [ "${LIBERALIS_CARDWIRE_ACTIVE:-}" = 1 ]; then
+            rm -f "$CW_STOPPED"
+            log "restarting cardwired.service $(cw_why)"
+        fi
+        return 0
+    fi
+    if hotplug_wedged; then
+        log "not restarting cardwired.service: a kernel task is stuck in PCI hot-plug"
+        return 0
+    fi
+    if [ -e "$CW_STOPPED" ]; then
+        log "starting cardwired.service $(cw_why)"
+        timeout 30 systemctl start cardwired.service >/dev/null 2>&1 || true
+        rm -f "$CW_STOPPED"
+        wait_cardwired_up
+        return 0
+    fi
+    if systemctl is-active -q cardwired.service 2>/dev/null; then
+        log "restarting cardwired.service $(cw_why)"
+        timeout 30 systemctl restart cardwired.service >/dev/null 2>&1 || timeout 30 systemctl start cardwired.service >/dev/null 2>&1 || true
+        wait_cardwired_up
+    fi
+}
+
+release_cardwired() {  # V1.2.6: always stop it while we cut (it re-opens /dev/nvidia0 at any time)
+    local leftover
+    if ! cw_running && ! cardwired_holds; then
+        return 0
+    fi
+    leftover=$(holders | sed -n 's/^ignored //p' | tr '\n' ' ' | sed 's/ $//')
+    log "stopping cardwired.service for the cut (it can re-open the NVIDIA device nodes at any time)${leftover:+; holders now: $leftover}"
+    stop_cardwired || return 1
+    if ! wait_cardwired_released; then
+        log "cardwired still holds /dev/nvidia* after stop"
+        return 1
+    fi
+    log "NVIDIA device nodes released by cardwired"
+    return 0
+}
+
+wait_gpu_gone() {  # after dgpu_disable=1; 0 = already gone (SETTLE=0 in tests: one check)
+    local i=0 gpu max=$SETTLE
+    gpu=$(nvidia_gpus | head -n 1)
+    [ -z "$gpu" ] && { log "NVIDIA GPU has left the PCI bus"; return 0; }
+    log "waiting for the firmware to eject the NVIDIA GPU"
+    while [ -n "$gpu" ]; do
+        if [ -n "$TESTING" ] || [ "$i" -ge "$max" ]; then
+            log "NVIDIA GPU still on the PCI bus at ${gpu##*/} (dgpu_disable=$(attr_get))"
+            return 1
+        fi
+        # Poll only (C1): the firmware ejects through acpiphp.
+        sleep 1; i=$((i + 1))
+        gpu=$(nvidia_gpus | head -n 1)
+    done
+    log "NVIDIA GPU has left the PCI bus"
+    return 0
+}
+
+# Returns 0 = restored; 1 = still in PCI hot-plug (nothing written or
+# started); 2 = GPU not back or dgpu_disable still 1. FCR_MSG = last result.
+FCR_MSG=""
+hotplug_quiet_wait() {  # (pass 3, M3) until no task has a hot-plug frame; bounded
+    local w=${LIBERALIS_DGPU_QUIET_WAIT:-20} i=0 t
+    [ -n "$TESTING" ] && w=0
+    while :; do
+        t=$(stuck_scan | tr '\n' ' ' | sed 's/ $//')
+        [ -z "$t" ] && return 0
+        [ "$i" -ge "$w" ] && break
+        sleep 1; i=$((i + 1))
+    done
+    REOPEN_WHY=$t
+    return 1
+}
+failed_cut_restore() {  # [--after-write]: write 0, wait for the GPU (no rescan), start cardwired, Cardwire's mode back
+    local gpu
+    FCR_MSG=""   # (pass 4, L-5)
+    log "fully restoring the GPU: dgpu_disable=0, then cardwired"
+    if [ "${1:-}" = --after-write ] && ! hotplug_quiet_wait; then
+        # (pass 3, M3) the eject is still running: a 0 write now would put
+        # the firmware's bus check on top of it. Write and start nothing.
+        set_cut_state 0
+        mark_reboot "kernel task stuck in PCI hot-plug: $REOPEN_WHY; the firmware eject is still running. If the screen stays black at the end of the reboot, hold the power button for 10 s"
+        log "not writing dgpu_disable=0 and not starting the GPU services or cardwired: the eject is still running in the kernel"
+        FCR_MSG="cutoff failed: the firmware eject is still running; reboot recommended"
+        return 1
+    fi
+    if [ "$(attr_get)" = 0 ]; then
+        # V1.2.6 (L4): 1 was never written (or did not take): no firmware call.
+        log "dgpu_disable is already 0"
+        wait_gpu_back >/dev/null || true
+    elif ! attr_set 0; then
+        log "WARNING writing dgpu_disable=0 failed (now: $(attr_get))"
+    else
+        log "dgpu_disable=0"
+        test_firmware_hotadd
+        wait_gpu_back >/dev/null || true
+    fi
+    rm -f "$MARK"
+    if [ "${1:-}" = --after-write ]; then
+        # (H-A) dgpu_disable=1 was tried: the eject may still be running.
+        reopen_safe_wait; case $? in
+            1)  set_cut_state 0
+                mark_reboot "kernel task stuck in PCI hot-plug: $REOPEN_WHY; the firmware eject is still running. If the screen stays black at the end of the reboot, hold the power button for 10 s"
+                log "not starting the GPU services or cardwired: the eject is still running in the kernel"
+                FCR_MSG="cutoff failed: the firmware eject is still running; reboot recommended"
+                return 1 ;;
+            2)  set_cut_state 0
+                if [ "$(attr_get)" = 1 ]; then
+                    # (pass 3, L1) the 0 write failed: the firmware still has
+                    # the GPU off, so cardwired must not open it.
+                    log "dgpu_disable is still 1 (the 0 write failed); leaving cardwired and the GPU services stopped"
+                    mark_reboot "dgpu_disable=0 could not be written after a failed cut; reboot while plugged in"
+                    FCR_MSG="cutoff failed: dgpu_disable=0 could not be written; reboot recommended"
+                    return 2
+                fi
+                log "the NVIDIA GPU is not back on the PCI bus; leaving the GPU services stopped"
+                mark_reboot "the NVIDIA GPU did not come back after dgpu_disable=0; it comes back at the next reboot"
+                FCR_MSG="cutoff failed: the GPU did not come back; reboot recommended"
+                restart_cardwired_after_gpu
+                cardwire_back
+                return 2 ;;
+        esac
+    fi
+    set_cut_state 0
+    gpu=$(nvidia_gpus | head -n 1)
+    start_nv_services_when_ready "$gpu"
+    restart_cardwired_after_gpu
+    cardwire_back
+    nv_powerd_recheck
+    return 0
+}
+
+# ---- the two actions -----------------------------------------------------------
+cut_off() {
+    local v gpu why mux
+    port_release   # (pass 6, L-2) a killed restore may have left the root port held "on"
+    v=$(attr_get) || { log "no ASUS dgpu_disable switch on this laptop: nothing to do"; return 0; }
+    reboot_flag_recheck
+    if stuck_half_state; then
+        log "stuck half-state: dgpu_disable=1 but the NVIDIA GPU is still on the PCI bus; finishing the cutoff"
+        remember "stuck half-state: finishing cutoff on battery"
+        [ -e "$MARK" ] || { mkdir -p "$STATE"; : >"$MARK"; }
+    elif [ "$v" = 1 ]; then
+        [ -e "$MARK" ] || { mkdir -p "$STATE"; : >"$MARK"; }
+        log "dGPU already off (dgpu_disable=1, power rail $(rail_state))"
+        remember "already off on battery (dgpu_disable=1, rail $(rail_state))"
+        sysctl_ stop liberalis-dgpu-retry.timer >/dev/null 2>&1 || true
+        tdp_reapply || true
+        return 0
+    fi
+    if fresh_resume; then   # V1.2.6.4: also while the sleep hook marker is present
+        defer_cut_after_resume
+        return 0
+    fi
+    if reboot_pending || check_stuck; then
+        log "dGPU cutoff skipped: $(head -n 1 "$REBOOT_FLAG" 2>/dev/null)"
+        remember "skipped: reboot recommended (a kernel task is stuck in PCI hot-plug)"
+        return 0
+    fi
+    if cut_fails_exceeded; then
+        log "dGPU cutoff skipped: the cut failed $(fails_text "$(cut_fail_count)") this boot; it is retried after the next reboot or plug cycle"
+        remember "the cut failed $(fails_text "$(cut_fail_count)") this boot; retried after next reboot or plug cycle"
+        sysctl_ stop liberalis-dgpu-retry.timer >/dev/null 2>&1 || true
+        return 0
+    fi
+    mux=$(mux_mode)
+    if [ "$mux" = 0 ]; then
+        log "dGPU cutoff skipped: the GPU MUX is in dGPU-only mode (gpu_mux_mode=0)"
+        remember "skipped: MUX in dGPU-only mode"
+        return 0
+    fi
+    if ! wait_asusd; then
+        retry_later "asusd is still starting (not writing dgpu_disable)"
+        return 0
+    fi
+    gpu=$(nvidia_gpus | head -n 1)
+    if why=$(lit_nvidia_output); then retry_later "a display is on on NVIDIA output $why"; return 0; fi
+    why=$(app_holders); case $? in
+        2) retry_later "cannot check for GPU users (install psmisc for fuser)"; return 0 ;;
+    esac
+    if [ -n "$why" ]; then retry_later "in use by $why"; return 0; fi
+    # V1.2.6 (M2): anything that will still have the GPU's own nodes open
+    # after we stop the GPU services blocks the cut. Check that before
+    # touching Cardwire or any service, so a blocked cut costs nothing.
+    why=$(strict_holders "cardwired nvidia-powerd nvidia-persiste"); case $? in
+        # (L2) cannot check: do not touch Cardwire or services at all.
+        2) retry_later "cannot check who has the NVIDIA GPU open (install psmisc for fuser)"; return 0 ;;
+    esac
+    if [ -n "$why" ]; then
+        case "$why" in
+            *kwin_wayland*) retry_later "the NVIDIA GPU is still open by $why (KWin uses it for a display; log out and back in, or plug in)" ;;
+            *) retry_later "the NVIDIA GPU is still open by $why" ;;
+        esac
+        return 0
+    fi
+    # Same first steps as Cardwire's Integrated mode: no new app can open
+    # the GPU, nvidia-powerd stops. Then our own services, then check again.
+    set_cut_state 1
+    cardwire_integrated
+    stop_nv_services
+    why=$(app_holders)
+    if [ -n "$why" ]; then
+        set_cut_state 0; start_nv_services; cardwire_back; retry_later "in use by $why"; return 0
+    fi
+    if ! release_cardwired; then
+        set_cut_state 0; start_nv_services; failed_cut_restore
+        remember "cutoff failed: cardwired still held the NVIDIA device nodes"
+        retry_later "cardwired still held the NVIDIA device nodes"
+        return 1
+    fi
+    why=$(app_holders)
+    if [ -n "$why" ]; then
+        set_cut_state 0; start_nv_services; start_cardwired; cardwire_back
+        retry_later "in use by $why"
+        return 0
+    fi
+    if [ -n "$gpu" ] && ! runtime_suspended "$gpu"; then
+        # No app uses it (checked above), so this does not block (V1.2.6 L5: no wait).
+        log "GPU still awake (runtime_status=$(cat "$gpu/power/runtime_status" 2>/dev/null)); no app uses it, cutting off anyway"
+    fi
+    [ -n "$gpu" ] && save_root_port "$gpu"
+    # (L1) asusd settled now, so attr_set does not have to wait after the check.
+    if ! wait_asusd; then
+        set_cut_state 0; start_nv_services; start_cardwired; cardwire_back
+        retry_later "asusd is still starting (not writing dgpu_disable)"; return 0
+    fi
+    # V1.2.6: nothing may still have the GPU's own nodes open. A remove then
+    # never finishes (NVIDIA waits for the last user), the firmware never
+    # powers the rail off, and PCI hot-plug is wedged until reboot.
+    # (H2) Checked again right before the write, with nothing in between.
+    why=$(strict_holders); case $? in
+        2) set_cut_state 0; start_nv_services; start_cardwired; cardwire_back
+           retry_later "cannot check who has the NVIDIA GPU open (install psmisc for fuser)"; return 0 ;;
+    esac
+    if [ -n "$why" ]; then
+        set_cut_state 0; start_nv_services; start_cardwired; cardwire_back
+        case "$why" in
+            *kwin_wayland*) retry_later "the NVIDIA GPU is still open by $why (KWin uses it for a display; log out and back in, or plug in)" ;;
+            *) retry_later "the NVIDIA GPU is still open by $why" ;;
+        esac
+        return 0
+    fi
+    # V1.2.6: no PCI remove from here. The firmware ejects the GPU through
+    # acpiphp (PEGP._EJ0), which also switches its power rail off.
+    log "writing dgpu_disable=1 (the firmware ejects the GPU and switches its power rail off)"
+    local t0 t1 rail wrote=0
+    t0=$(date +%s)
+    set_cut_state 2
+    attr_set 1 && wrote=1
+    t1=$(date +%s)
+    if [ "$wrote" = 0 ] && [ "${ATTR_SKIPPED:-0}" = 1 ]; then
+        # Nothing was written (L1): undo like a blocked cut.
+        set_cut_state 0; start_nv_services; start_cardwired; cardwire_back
+        retry_later "asusd restarted right before the write"; return 0
+    fi
+    if [ "$wrote" = 1 ]; then
+        [ "${ATTR_WRITE_ERR:-0}" = 1 ] && log "dgpu_disable reads 1 after the error (took $((t1 - t0))s); waiting for the eject"
+        test_firmware_eject
+        mkdir -p "$STATE"; : >"$MARK"
+        if wait_gpu_gone; then
+            set_cut_state 0
+            rail=$(rail_wait off)
+            case "$rail" in
+                off) log "dGPU power rail ${POWER_RES} is off (root port $(root_port): $(cat "$LP_SYS/bus/pci/devices/$(root_port)/power/runtime_status" 2>/dev/null || echo unknown))" ;;
+                on)  log "WARNING dGPU power rail ${POWER_RES} is still on after the cut (dgpu_disable took $((t1 - t0))s)"
+                     check_stuck || true ;;
+                *)   log "dGPU power rail state unknown (no ACPI power resource ${POWER_RES})" ;;
+            esac
+            start_cardwired
+            cut_fails_reset
+            log "dGPU cut off for battery (dgpu_disable=1)"
+            if [ "$rail" = on ]; then
+                remember "cut off on battery (dgpu_disable=1), but the power rail stayed on$(reboot_pending && echo '; reboot recommended')"
+            else
+                remember "cut off on battery (dgpu_disable=1, rail ${rail})"
+            fi
+            sysctl_ stop liberalis-dgpu-retry.timer >/dev/null 2>&1 || true
+            tdp_reapply || true
+            return 0
+        fi
+    fi
+    # The GPU did not leave. (H3) A stuck eject holds the kernel's PCI
+    # hot-plug lock: then touch nothing more (no 0 write, no services, no
+    # cardwired, which would open the half-removed GPU) until a reboot.
+    if check_stuck; then
+        set_cut_state 0
+        log "the firmware eject is stuck in the kernel; leaving the NVIDIA GPU alone until a reboot"
+        mkdir -p "$STATE"; : >"$MARK"
+        remember "cutoff stuck: reboot recommended (plugged in, the GPU comes back after the reboot)"
+        cut_failed_after_write "the firmware eject is stuck in the kernel" --no-retry
+        return 1
+    fi
+    # Still state 2 here: failed_cut_restore opens nothing until it is safe (H-A).
+    if [ "$wrote" = 1 ]; then
+        log "dgpu_disable=1 but the NVIDIA GPU stayed on the PCI bus; bringing the GPU back"
+        failed_cut_restore --after-write || { remember "$FCR_MSG"; cut_failed_after_write "${FCR_MSG#cutoff failed: }" --no-retry; return 1; }
+        remember "cutoff failed: dgpu_disable=1 but the GPU stayed on the PCI bus"
+        cut_failed_after_write "dgpu_disable=1 but the GPU stayed on the PCI bus"
+        return 1
+    fi
+    log "writing dgpu_disable=1 failed; bringing the GPU back"
+    failed_cut_restore --after-write || { remember "$FCR_MSG"; cut_failed_after_write "${FCR_MSG#cutoff failed: }" --no-retry; return 1; }
+    remember "cutoff failed: firmware refused dgpu_disable=1"
+    cut_failed_after_write "the firmware refused dgpu_disable=1"
+    return 1
+}
+
+# V1.2.6: after dgpu_disable=0 the firmware brings the GPU back by itself
+# (~0.5 s on the G14) once its root port is awake (restore_write0). Wait for
+# it; the automatic paths never rescan the bus (at most one port-only rescan
+# in restore_fallback).
+return_wait() {
+    local w=${LIBERALIS_DGPU_RETURN_WAIT:-}
+    if [ -z "$w" ]; then
+        if [ -n "$TESTING" ]; then w=0; else w=$(lp_conf_get DGPU_RETURN_WAIT 30); fi
+    fi
+    printf '%s' "${w:-30}"
+}
+wait_gpu_back() {  # prints the GPU dir; 0 = back within return_wait seconds
+    local i=0 w gpu
+    w=$(return_wait)
+    gpu=$(nvidia_gpus | head -n 1)
+    while [ -z "$gpu" ] && [ "$i" -lt "$w" ]; do
+        sleep 1; i=$((i + 1))
+        gpu=$(nvidia_gpus | head -n 1)
+    done
+    [ -n "$gpu" ] || return 1
+    printf '%s' "$gpu"
+}
+
+bring_back() {  # [--no-rescan | --auto]   (no option = manual restore: may rescan)
+    local v i wrc gpu="" norescan=${1:-} tries sleep_s passive
+    ATTR_WRITE_ERR=0
+    sysctl_ stop liberalis-dgpu-retry.timer >/dev/null 2>&1 || true
+    v=$(attr_get) || { log "no ASUS dgpu_disable switch on this laptop: nothing to do"; return 0; }
+    reboot_flag_recheck
+    if [ "$norescan" != --no-rescan ] && { reboot_pending || check_stuck; }; then
+        # A stuck hot-plug task holds the PCI lock: any rescan would hang too.
+        # Leave the firmware with dgpu_disable=0 so the next boot has the GPU.
+        log "not bringing the GPU back now: $(head -n 1 "$REBOOT_FLAG" 2>/dev/null)"
+        if [ "$v" != 0 ] && attr_set 0; then log "dgpu_disable=0 (the GPU comes back at the next boot)"; fi
+        rm -f "$MARK"
+        remember "restore pending: reboot recommended (the GPU comes back at the next boot)"
+        restart_cardwired_after_gpu
+        cardwire_back
+        return 1
+    fi
+    if stuck_half_state; then
+        log "stuck half-state: dgpu_disable=1 but the NVIDIA GPU is still on the PCI bus; restoring"
+    fi
+    if ! wait_asusd; then
+        log "asusd is still starting; not writing dgpu_disable=0 now"
+        remember "restore delayed: asusd is still starting"
+        return 1
+    fi
+    if [ "$v" != 0 ]; then
+        log "writing dgpu_disable=0"
+        if [ "$norescan" = --no-rescan ]; then restore_write0 --no-wake; else restore_write0; fi
+        wrc=$?   # (pass 7, L-3)
+        if [ "$wrc" != 0 ]; then
+            v=$(attr_get)
+            if [ "$v" = 0 ]; then
+                log "writing dgpu_disable=0 reported an error, but the value is 0; continuing with PCI rescan"
+            else
+                log "writing dgpu_disable=0 failed (now: $v); reboot while plugged in"
+                remember "restore FAILED: dgpu_disable stays $v"
+                port_release
+                return 1
+            fi
+        fi
+        log "dgpu_disable=0"
+    fi
+    rm -f "$MARK"
+    if [ "$norescan" = --no-rescan ]; then
+        cardwire_back
+        remember "dgpu_disable=0 (GPU appears at next boot)"
+        return 0
+    fi
+    if [ "$norescan" = --auto ]; then
+        # (pass 7, M-1) The first write's _QA9 Bus Check (~6 s later) finds a
+        # GPU that was just hot-added and is still being probed by nvidia (D0),
+        # so acpiphp's set-D0 is a no-op there. We rely on that; no hold needed.
+        test_firmware_hotadd
+        log "waiting up to $(return_wait)s for the firmware to bring the NVIDIA GPU back (no bus rescan)"
+        if gpu=$(wait_gpu_back) || { log "the NVIDIA GPU did not come back within $(return_wait)s; trying the root-port fallback"; restore_fallback && gpu=$FB_GPU; }; then
+            fb_finish_firmware "$gpu"   # (pass 6, M-1) on every path where the first write timed out
+            port_release
+            log "NVIDIA GPU is back at ${gpu##*/} (power rail $(rail_wait on))"
+            remember "GPU back at ${gpu##*/} (dgpu_disable=0)"
+            # (M-A) only now: with no GPU, nvidia-powerd exits cleanly and
+            # systemd (Restart=on-failure) never starts it again. (pass 3,
+            # M1) and only once the NVIDIA driver has the GPU set up.
+            start_nv_services_when_ready "$gpu"
+            restart_cardwired_after_gpu
+            cardwire_back
+            nv_powerd_recheck
+            return 0
+        fi
+        port_release
+        log "the NVIDIA GPU did not come back (fallback included); leaving it off until the next reboot"
+        if [ "$PORT_HUNG" = 1 ]; then
+            mark_reboot "waking the GPU's root port is stuck in the kernel; the GPU comes back at the next reboot"
+        else
+            check_stuck || mark_reboot "the NVIDIA GPU did not come back after dgpu_disable=0; it comes back at the next reboot"
+        fi
+        remember "restore pending: the GPU did not come back; reboot recommended (it comes back at the next boot)"
+        restart_cardwired_after_gpu
+        cardwire_back
+        return 1
+    fi
+    # Poll and rescan until vendor 10de is back, then restart cardwired.
+    # One rescan is not always enough (V1.2.3 left the GPU missing on AC).
+    tries=${LIBERALIS_DGPU_RESCAN_TRIES:-20}
+    if [ -n "${LIBERALIS_DGPU_RESCAN_SLEEP:-}" ]; then
+        sleep_s=$LIBERALIS_DGPU_RESCAN_SLEEP
+    elif [ -n "$TESTING" ]; then
+        sleep_s=0
+    else
+        sleep_s=1
+    fi
+    gpu=$(nvidia_gpus | head -n 1)
+    # V1.2.5: the firmware hot-adds the GPU by itself after dgpu_disable=0
+    # (about 3 s on the G14). Wait for that first; a rescan racing the
+    # hot-add hung in the kernel.
+    passive=${LIBERALIS_DGPU_PASSIVE_WAIT:-}
+    if [ -z "$passive" ]; then
+        if [ -n "$TESTING" ]; then passive=0; else passive=$(lp_conf_get DGPU_PASSIVE_WAIT 12); fi
+    fi
+    i=0
+    if [ -z "$gpu" ] && [ "${passive:-0}" -gt 0 ] 2>/dev/null; then
+        log "waiting up to ${passive}s for the firmware to bring the NVIDIA GPU back before any rescan"
+        while [ -z "$gpu" ] && [ "$i" -lt "$passive" ]; do
+            sleep 1; i=$((i + 1))
+            gpu=$(nvidia_gpus | head -n 1)
+        done
+    fi
+    i=0
+    RESCAN_HUNG=0
+    if [ -z "$gpu" ] && restore_fallback; then gpu=$FB_GPU; fi
+    [ "$PORT_HUNG" = 1 ] && tries=0
+    while [ -z "$gpu" ] && [ "$i" -lt "$tries" ]; do
+        i=$((i + 1))
+        log "PCI rescan $i/$tries (root port $(root_port)): looking for the NVIDIA GPU (10de)"
+        rescan
+        gpu=$(nvidia_gpus | head -n 1)
+        [ "$RESCAN_HUNG" = 1 ] && break
+        [ -n "$gpu" ] && break
+        [ "$sleep_s" = 0 ] || sleep "$sleep_s"
+        gpu=$(nvidia_gpus | head -n 1)
+    done
+    [ -n "$gpu" ] && fb_finish_firmware "$gpu"   # (pass 6, M-1)
+    port_release
+    if [ -n "$gpu" ]; then
+        start_nv_services_when_ready "$gpu"   # (M-A, pass 3 M1) once the GPU and its driver are back
+        log "NVIDIA GPU is back at ${gpu##*/}"
+        remember "GPU back at ${gpu##*/} (dgpu_disable=0)"
+        restart_cardwired_after_gpu
+        cardwire_back
+        nv_powerd_recheck
+        return 0
+    fi
+    if [ "$PORT_HUNG" = 1 ]; then
+        mark_reboot "waking the GPU's root port is stuck in the kernel; the GPU comes back at the next reboot"
+    fi
+    if [ "$RESCAN_HUNG" = 1 ]; then
+        mark_reboot "the PCI rescan is stuck in the kernel; the GPU comes back at the next boot"
+        log "restore FAILED: the PCI rescan is stuck in the kernel; reboot while plugged in (the GPU comes back at boot)"
+        remember "restore FAILED: PCI rescan stuck in the kernel; reboot plugged in"
+        restart_cardwired_after_gpu
+        cardwire_back
+        return 1
+    fi
+    log "restore FAILED: dgpu_disable=0 but the NVIDIA GPU is not on the PCI bus after ${tries} rescans; reboot while plugged in"
+    remember "restore FAILED: dgpu_disable=0 but the GPU is not on the PCI bus; run: sudo liberalis-power dgpu-restore (or reboot plugged in)"
+    restart_cardwired_after_gpu
+    cardwire_back
+    return 1
+}
+
+# ---- Cardwire ------------------------------------------------------------------
+# The real settings live in the running cardwired (what the Cardwire GUI
+# shows): D-Bus org.opengamingcollective.cardwire, object
+# /org/opengamingcollective/cardwire, interface ...cardwire.Config with the
+# properties BatteryAutoSwitch (b, "Switch mode on battery"),
+# BatteryAutoSwitchMode (u, "Switch mode on AC power": 0 Integrated, 1 Hybrid,
+# 2 Manual, 3 Smart), ExperimentalNvidiaBlock (b), AutoApplyGpuState (b),
+# ExternalDisplayAutoSwitch (b), and ...cardwire.Mode with Mode (u).
+# /etc/cardwire/cardwire.toml is only read when cardwired starts, and can
+# differ from what the daemon uses (V1.2.1 read the file and wrongly said
+# "already off"). So: D-Bus while cardwired runs (every write is read back),
+# the file only while it is stopped.
+CW_BUS=org.opengamingcollective.cardwire
+CW_OBJ=/org/opengamingcollective/cardwire
+CW_IF=org.opengamingcollective.cardwire
+BUSCTL=${LIBERALIS_CARDWIRE_BUSCTL:-busctl}
+# V1.2.6 (H4): every D-Bus call and Cardwire CLI call is time-limited, so a
+# wedged cardwired cannot stretch a run past the unit timeout.
+BUS_TMO=(--timeout=2)
+[ -n "$TESTING" ] && BUS_TMO=()
+cw_cli() { timeout 5 "$CW_CLI" "$@" 9>&-; }
+
+cw_running() {
+    if [ -n "$TESTING" ]; then
+        [ -e "$CW_STOPPED" ] && return 1
+        [ "${LIBERALIS_CARDWIRE_ACTIVE:-}" = 1 ]
+        return $?
+    fi
+    systemctl is-active -q cardwired.service 2>/dev/null
+}
+
+# Batch-read one Cardwire interface with Properties.GetAll (one D-Bus call
+# instead of one Properties.Get per setting). Used by status so the Power
+# app does not flood cardwired's journal. Falls back to get-property.
+cw_cache_dir() {  # V1.2.5: root -> /run/liberalis-power; the Power app (a user) -> $XDG_RUNTIME_DIR
+    local d
+    if [ "$(id -u)" -eq 0 ]; then
+        # V1.2.6 (L3): one folder per run, so two status runs never delete each other's cache.
+        mkdir -p "$RUN_DIR" 2>/dev/null || true
+        d=$(mktemp -d "$RUN_DIR/cw-prop-cache.XXXXXX" 2>/dev/null) || d="$RUN_DIR/cw-prop-cache.$$"
+    elif [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -d "$XDG_RUNTIME_DIR" ] && [ -w "$XDG_RUNTIME_DIR" ]; then
+        d="$XDG_RUNTIME_DIR/liberalis-power-cw-cache.$$"
+    elif [ -d "$RUN_DIR" ] && [ -w "$RUN_DIR" ]; then
+        d="$RUN_DIR/cw-prop-cache"
+    else
+        d=$(mktemp -d 2>/dev/null) || return 1
+    fi
+    printf '%s' "$d"
+}
+cw_props_load() {  # <iface suffix>
+    local json iface=$1
+    command -v "$BUSCTL" >/dev/null 2>&1 || return 1
+    [ -n "$CW_CACHE" ] || CW_CACHE=$(cw_cache_dir) || return 1
+    mkdir -p "$CW_CACHE" 2>/dev/null || return 1
+    if [ -n "$TESTING" ]; then
+        json=$("$BUSCTL" --system --json=short call "$CW_BUS" "$CW_OBJ" org.freedesktop.DBus.Properties GetAll s "$CW_IF.$iface" 2>/dev/null) || return 1
+    else
+        # A short timeout so a wedged cardwired (GPU just cut off) cannot hang status.
+        json=$("$BUSCTL" --timeout=2 --system --json=short call "$CW_BUS" "$CW_OBJ" org.freedesktop.DBus.Properties GetAll s "$CW_IF.$iface" 2>/dev/null) || return 1
+    fi
+    [ -n "$json" ] || return 1
+    # V1.2.5: the JSON goes in through the environment. It used to be piped
+    # into python3 while the script itself came from this heredoc, so the
+    # heredoc won, stdin was empty, GetAll was never cached, and status fell
+    # back to one D-Bus Get per setting (cardwired logged every one).
+    CW_GETALL_JSON="$json" python3 - "$CW_CACHE" "$iface" <<'PY' 2>/dev/null
+import json, os, sys, pathlib
+cache, iface = pathlib.Path(sys.argv[1]), sys.argv[2]
+raw = os.environ.get("CW_GETALL_JSON", "").strip()
+if not raw:
+    sys.exit(1)
+try:
+    j = json.loads(raw)
+except json.JSONDecodeError:
+    sys.exit(1)
+data = j.get("data", j)
+if isinstance(data, dict) and "data" in data and "type" in data and isinstance(data.get("data"), dict):
+    data = data["data"]
+if not isinstance(data, dict):
+    sys.exit(1)
+n = 0
+for k, v in data.items():
+    typ = val = None
+    if isinstance(v, dict) and "type" in v and "data" in v:
+        typ, val = v["type"], v["data"]
+    elif isinstance(v, bool):
+        typ, val = "b", v
+    elif isinstance(v, int):
+        typ, val = "u", v
+    elif isinstance(v, str):
+        typ, val = "s", v
+    else:
+        continue
+    if typ == "b":
+        line = "b true" if val else "b false"
+    elif typ in ("u", "i", "t", "n", "q"):
+        line = "%s %s" % (typ, int(val))
+    elif typ == "s":
+        line = "s %s" % val
+    else:
+        continue
+    (cache / ("%s.%s" % (iface, k))).write_text(line + "\n")
+    n += 1
+sys.exit(0 if n else 1)
+PY
+}
+
+cw_props_clear() { [ -n "$CW_CACHE" ] && rm -rf "$CW_CACHE"; return 0; }
+
+cw_prop() {  # <iface suffix> <property>: prints the raw busctl value ("b true", "u 1")
+    if [ -n "$CW_CACHE" ] && [ -r "$CW_CACHE/$1.$2" ]; then
+        cat "$CW_CACHE/$1.$2"
+        return 0
+    fi
+    command -v "$BUSCTL" >/dev/null 2>&1 || return 1
+    "$BUSCTL" "${BUS_TMO[@]}" --system get-property "$CW_BUS" "$CW_OBJ" "$CW_IF.$1" "$2" 2>/dev/null
+}
+cw_prop_set() {  # <iface suffix> <property> <type> <value>
+    command -v "$BUSCTL" >/dev/null 2>&1 || return 1
+    "$BUSCTL" "${BUS_TMO[@]}" --system set-property "$CW_BUS" "$CW_OBJ" "$CW_IF.$1" "$2" "$3" "$4" >/dev/null 2>&1
+}
+cw_bool() {  # <property>: true | false | (nothing)
+    case "$(cw_prop Config "$1")" in "b true") echo true ;; "b false") echo false ;; esac
+}
+mode_name() { case "$1" in 0) echo integrated ;; 1) echo hybrid ;; 2) echo manual ;; 3) echo smart ;; esac; }
+mode_num() { case "$1" in integrated) echo 0 ;; hybrid) echo 1 ;; manual) echo 2 ;; smart) echo 3 ;; esac; }
+
+cardwire_file_get() {  # battery switch from cardwire.toml: true | false | (nothing)
+    [ -r "$CW_TOML" ] || return 0
+    python3 - "$CW_TOML" <<'PY' 2>/dev/null
+import sys, tomllib
+with open(sys.argv[1], "rb") as f:
+    c = tomllib.load(f)
+v = c.get("global_settings", {}).get("battery_switch", {}).get("enabled")
+if v is None:
+    v = c.get("battery_auto_switch")      # Cardwire config before mid 2026
+if v is not None:
+    print("true" if v else "false")
+PY
+}
+
+cardwire_get() {  # "Switch mode on battery": true | false | (nothing: no Cardwire)
+    local v
+    if cw_running; then
+        v=$(cw_bool BatteryAutoSwitch)
+        if [ -n "$v" ]; then printf '%s\n' "$v"; return 0; fi
+    fi
+    cardwire_file_get
+}
+
+cardwire_file_set() {  # true|false: edit cardwire.toml (cardwired not running)
+    python3 - "$CW_TOML" "$1" <<'PY'
+import re, sys
+path, want = sys.argv[1], sys.argv[2]
+text = open(path, encoding="utf-8").read()
+out, sec, done = [], "", False
+for line in text.splitlines(keepends=True):
+    s = line.strip()
+    if s.startswith("[") and s.endswith("]"):
+        sec = s.strip("[]").strip()
+    elif not done and sec == "global_settings.battery_switch" and re.match(r"enabled\s*=", s):
+        line = "enabled = %s\n" % want; done = True
+    elif not done and sec == "" and re.match(r"battery_auto_switch\s*=", s):
+        line = "battery_auto_switch = %s\n" % want; done = True
+    out.append(line)
+if not done:
+    sys.exit(1)
+tmp = path + ".liberalis-tmp"
+open(tmp, "w", encoding="utf-8").write("".join(out))
+import os, shutil
+shutil.copymode(path, tmp)
+os.replace(tmp, path)
+PY
+}
+
+cardwire_set() {  # true|false; verified where Cardwire really reads it
+    local want=$1
+    if cw_running; then
+        # The daemon saves its own file when a property is set over D-Bus.
+        cw_prop_set Config BatteryAutoSwitch b "$want" || true
+        [ "$(cw_bool BatteryAutoSwitch)" = "$want" ] && return 0
+        # Older CLI as a second try, then read the daemon's value again.
+        if command -v "$CW_CLI" >/dev/null 2>&1; then
+            cw_cli config battery-auto-switch "$want" >/dev/null 2>&1 || true
+            [ "$(cw_bool BatteryAutoSwitch)" = "$want" ] && return 0
+        fi
+        [ -n "$(cw_prop Config BatteryAutoSwitch)" ] && return 1     # daemon answers but refused
+    fi
+    [ -w "$CW_TOML" ] || return 1
+    cardwire_file_set "$want" || return 1
+    # (pass 3, L3) reachable from the exit trap: never block.
+    [ -z "$TESTING" ] && timeout 10 systemctl try-restart --no-block cardwired.service >/dev/null 2>&1
+    [ "$(cardwire_file_get)" = "$want" ]
+}
+
+cardwire_quiet() {  # enable, and every cut/restore while the cutoff is on
+    local cur
+    cur=$(cardwire_get)
+    case "$cur" in
+        true)
+            mkdir -p "$STATE"; [ -e "$CW_PREV" ] || echo true >"$CW_PREV"
+            if cardwire_set false; then
+                log "Cardwire: \"Switch mode on battery\" turned off (verified); Liberalis switches it instead"
+            else
+                log "WARNING Cardwire's \"Switch mode on battery\" is still on and could not be turned off; turn it off in the Cardwire app"
+            fi
+            ;;
+        false) [ "${1:-}" = quiet ] || log "Cardwire: \"Switch mode on battery\" is off (read from $(cw_running && [ -n "$(cw_bool BatteryAutoSwitch)" ] && echo cardwired || echo "$CW_TOML"))" ;;
+        *) [ "${1:-}" = quiet ] || { cw_running && log "WARNING cardwired runs but its settings could not be read over D-Bus"; } ;;
+    esac
+}
+
+cardwire_restore() {  # called by disable
+    [ "$(cat "$CW_PREV" 2>/dev/null)" = true ] || return 0
+    if cardwire_set true; then log "Cardwire: \"Switch mode on battery\" turned back on"; fi
+    rm -f "$CW_PREV"
+}
+
+cw_mode_get() {  # integrated | hybrid | manual | smart | (nothing)
+    local m=""
+    case "$(cw_prop Mode Mode)" in "u "[0-3]) m=$(mode_name "$(cw_prop Mode Mode | cut -d' ' -f2)") ;; esac
+    if [ -z "$m" ] && command -v "$CW_CLI" >/dev/null 2>&1; then
+        m=$(cw_cli get 2>/dev/null | sed -n 's/^Current Mode: *//p' | head -n 1)
+    fi
+    printf '%s' "$m" | tr '[:upper:]' '[:lower:]'
+}
+cw_mode_set() {  # <mode>; verified
+    local n
+    n=$(mode_num "$1"); [ -n "$n" ] || return 1
+    cw_prop_set Mode Mode u "$n" || true
+    if [ "$(cw_mode_get)" != "$1" ] && command -v "$CW_CLI" >/dev/null 2>&1; then
+        cw_cli set "$1" >/dev/null 2>&1 || true
+    fi
+    [ "$(cw_mode_get)" = "$1" ]
+}
+cardwire_integrated() {  # before the cutoff; remembers the old mode
+    local cur
+    cw_running || return 0
+    cardwire_quiet quiet
+    cur=$(cw_mode_get)
+    [ -n "$cur" ] || return 0
+    [ "$cur" = integrated ] && return 0
+    mkdir -p "$STATE"; printf '%s\n' "$cur" >"$CW_MODE_PREV"
+    if cw_mode_set integrated; then
+        log "Cardwire: switched to Integrated (was $cur)"
+    else
+        log "Cardwire: could not switch to Integrated (still $(cw_mode_get)); continuing"
+    fi
+}
+cardwire_back() {  # after the GPU is back: re-assert the saved mode (default Hybrid).
+    # The Cardwire GUI or AutoApplyGpuState can leave the 5080 off after a
+    # restore; always set the mode again once the card is on the bus.
+    local want="" i=0   # V1.2.5: set -u; empty when no Cardwire mode was saved
+    if [ -r "$CW_MODE_PREV" ]; then
+        want=$(head -n 1 "$CW_MODE_PREV" | tr -cd '[:lower:]')
+    fi
+    [ -n "$want" ] || want=hybrid
+    cw_running || { log "Cardwire not running; it keeps its saved mode (set it with: cardwire set $want)"; return 0; }
+    # cardwired may just have been restarted: give it up to 10 s to answer.
+    while [ -z "$(cw_mode_get)" ] && [ "$i" -lt 5 ] && [ -z "$TESTING" ]; do sleep 1; i=$((i + 1)); done
+    if [ "$(cw_mode_get)" = "$want" ] || cw_mode_set "$want"; then
+        log "Cardwire: back to ${want^}"
+        rm -f "$CW_MODE_PREV"
+    else
+        # L-1 (pass 3): WARNING once per boot (marker under /run/liberalis),
+        # then info; keep retrying so a later apply can still heal.
+        mkdir -p "$LIBERALIS_RUN" 2>/dev/null || true
+        if [ ! -e "$CW_BACK_FAIL_MARK" ]; then
+            log "WARNING Cardwire did not switch back to ${want^}; run: cardwire set $want"
+            : >"$CW_BACK_FAIL_MARK" 2>/dev/null || true
+        else
+            log "Cardwire did not switch back to ${want^}; run: cardwire set $want"
+        fi
+    fi
+    enabled && cardwire_quiet quiet
+}
+
+cardwire_back_if_stranded() {  # V1.2.6.3 M-1 (pass 2/3): restore a leftover Cardwire mode
+    # persist_zero_early writes 0 and removes MARK but does not call
+    # cardwire_back (starting cardwired/nvidia-powerd mid-shutdown conflicts
+    # with the shutdown transaction). A later apply on AC, or session-up on
+    # AC, must put Cardwire back. Guards:
+    #   - not while the system is stopping (udev plug-in during shutdown)
+    #   - only on AC (on battery a legitimate cut leaves Integrated + the
+    #     prev file on purpose; cardwire_back would undo the cut's mode)
+    #   - no MARK (if MARK is set, bring_back / cut_off owns the path)
+    #   - dgpu_disable is 0 (S-1: do not restore Hybrid if the firmware
+    #     still has the GPU disabled with no Liberalis cut)
+    #   - the NVIDIA GPU is on the bus (nvidia_gpus; no lspci)
+    #   - cardwire-mode.prev exists and Cardwire is running
+    # cardwire_back is idempotent: it removes the prev file on success, so
+    # a later apply or the 2-pass plug loop cannot keep calling it.
+    # Heal on battery when the cutoff is disabled is deferred to 1.2.7 (L-3).
+    local v gpu
+    system_is_stopping && return 0
+    lp_on_ac || return 0
+    [ -e "$MARK" ] && return 0
+    v=$(attr_get)
+    if [ "$v" != 0 ]; then
+        [ "$v" = 1 ] && log "Cardwire mode left as is: dgpu_disable is 1 with no Liberalis cut"
+        return 0
+    fi
+    gpu=$(nvidia_gpus | head -n 1)
+    if [ -z "$gpu" ]; then
+        log "Cardwire mode left as is: NVIDIA GPU is not on the bus yet"
+        return 0
+    fi
+    [ -r "$CW_MODE_PREV" ] || return 0
+    if ! cw_running; then
+        log "Cardwire mode restore pending: cardwired not running yet"
+        return 0
+    fi
+    cardwire_back
+}
+
+cardwire_settings() {  # status lines: everything the Cardwire GUI shows
+    local v src="none"
+    if cw_running && [ -n "$(cw_prop Config BatteryAutoSwitch)" ]; then
+        src="cardwired"
+        printf 'cardwire_ac_mode=%s\n' "$(mode_name "$(cw_prop Config BatteryAutoSwitchMode | cut -d' ' -f2)")"
+        printf 'cardwire_nvidia_block=%s\n' "$(cw_bool ExperimentalNvidiaBlock)"
+        printf 'cardwire_auto_apply=%s\n' "$(cw_bool AutoApplyGpuState)"
+        printf 'cardwire_display_switch=%s\n' "$(cw_bool ExternalDisplayAutoSwitch)"
+    elif cw_running; then
+        src="unavailable"
+        printf 'cardwire_props=unavailable\n'
+        printf 'cardwire_props_detail=Cardwire is running, but its settings could not be read (normal while the NVIDIA GPU is off)\n'
+    elif [ -r "$CW_TOML" ]; then
+        src="file"
+    fi
+    v=$(cw_running && echo yes || echo no)
+    # cardwire_running is printed first in status() so a failed GetAll cannot hide it.
+    printf 'cardwire_source=%s\n' "$src"
+    [ "$v" = yes ] || true
+}
+
+tdp_reapply() {
+    local tdp=${LIBERALIS_ASUSD_TDP:-/usr/libexec/liberalis/liberalis-asusd-tdp}
+    lp_on_ac && return 0
+    [ -x "$tdp" ] || return 0
+    timeout 20 "$tdp" reapply 9>&- || true   # (L5) never holds the lock fd
+}
+
+need_root() {
+    if [ -z "$TESTING" ] && [ -z "${LIBERALIS_POWER_SYSFS:-}" ] && [ "$(id -u)" -ne 0 ]; then
+        echo "Run with sudo." >&2; exit 1
+    fi
+}
+
+status() {
+    local v stuck=no restore=n/a last
+    CW_CACHE=$(cw_cache_dir 2>/dev/null) || CW_CACHE=""
+    cw_props_clear
+    # running comes from systemd, not D-Bus (GetAll can fail while the GPU is off).
+    printf 'cardwire_running=%s\n' "$(cw_running && echo yes || echo no)"
+    cw_props_load Config || true
+    cw_props_load Mode || true
+    v=$(attr_get) || v="none (no ASUS dgpu_disable switch)"
+    stuck_half_state && stuck=yes
+    last=$(cat "$LAST" 2>/dev/null || echo none)
+    if [ "$v" = 0 ] && [ -z "$(nvidia_gpus)" ]; then
+        case "$last" in
+            *'restore FAILED'*|*'not on the PCI bus'*|*'not visible yet'*) restore=failed ;;
+            *'restore pending'*) restore=reboot ;;
+            *) restore=pending ;;
+        esac
+    elif [ "$v" = 0 ] && [ -n "$(nvidia_gpus)" ]; then
+        restore=ok
+    fi
+    printf 'gpu_restore=%s\n' "$restore"
+    if lp_has_dgpu_switch 2>/dev/null; then
+        printf 'applicable=yes\n'
+    else
+        printf 'applicable=no\n'
+        if lp_is_virt 2>/dev/null; then
+            printf 'applicable_reason=not applicable on this hardware (VM, no ASUS dgpu_disable switch)\n'
+        else
+            printf 'applicable_reason=not applicable on this hardware (no ASUS dgpu_disable switch)\n'
+        fi
+    fi
+    printf 'cutoff=%s\n' "$(enabled && echo on || echo off)"
+    printf 'dgpu_disable=%s\n' "$v"
+    printf 'nvidia_on_pci=%s\n' "$([ -n "$(nvidia_gpus)" ] && echo yes || echo no)"
+    printf 'dgpu_rail=%s\n' "$(rail_state)"
+    printf 'dgpu_rail_resource=%s\n' "$POWER_RES"
+    if reboot_pending; then
+        printf 'reboot_recommended=yes\n'
+        printf 'reboot_recommended_detail=%s\n' "$(head -n 1 "$REBOOT_FLAG" 2>/dev/null)"
+    else
+        printf 'reboot_recommended=no\n'
+    fi
+    printf 'stuck_half_state=%s\n' "$stuck"
+    if [ "$stuck" = yes ]; then
+        printf 'stuck_detail=dgpu_disable=1 but the NVIDIA GPU is still on the PCI bus\n'
+    fi
+    printf 'set_by_liberalis=%s\n' "$([ -e "$MARK" ] && echo yes || echo no)"
+    printf 'cardwire_battery_switch=%s\n' "$(cardwire_get || true)"
+    cardwire_settings
+    printf 'cardwire_mode=%s\n' "$(cw_running && cw_mode_get || true)"
+    if [ "$(cw_running && echo yes || echo no)" != yes ] && { [ -r "$CW_TOML" ] || [ -e "$CW_PREV" ] || [ -e "$CW_STOPPED" ]; }; then
+        printf 'cardwire_down=yes\n'
+        printf 'cardwire_down_detail=cardwired is not running; the Cardwire app will fail with ServiceUnknown until it is started\n'
+    else
+        printf 'cardwire_down=no\n'
+    fi
+    printf 'ignore_holders=%s\n' "$IGNORE_HOLDERS"
+    if [ -e "$WATCH_DISABLED" ]; then
+        printf 'cutoff_autodisabled=yes\n'
+        printf 'cutoff_autodisabled_detail=%s\n' "$(tr '\n' ' ' <"$WATCH_DISABLED" | sed 's/[[:space:]]*$//')"
+    else
+        printf 'cutoff_autodisabled=no\n'
+    fi
+    printf 'boot_watch_pending=%s\n' "$([ -e "$WATCH_PENDING" ] && echo yes || echo no)"
+    printf 'boot_watch_strikes=%s\n' "$(watch_strikes_count)"
+    printf 'last=%s\n' "$(cat "$LAST" 2>/dev/null || echo none)"
+    cw_props_clear
+}
+
+case "${1:-status}" in
+    status) status ;;
+    apply)
+        need_root
+        CMD=apply
+        # (M-D) 30 s: lock wait + worst-case cut stays within TimeoutStartSec.
+        dgpu_lock 30
+        rc=0
+        # V1.2.6 (M1): a plug event that arrives while this oneshot runs is
+        # merged into the running job, so check the power source again at
+        # the end and act once more if it changed.
+        for pass in 1 2; do
+            src=$(lp_on_ac && echo ac || echo battery)
+            # (pass 3, M2) a plug-in starts the failed-cut count again.
+            [ "$src" = ac ] && cut_fails_reset
+            if enabled && [ "$src" = battery ]; then
+                if ! graphical_settled; then
+                    defer_cut_until_graphical
+                else
+                    cut_off || rc=$?
+                    watch_cut_done
+                fi
+            elif [ -e "$MARK" ] || { enabled && [ "$(attr_get)" = 1 ]; }; then
+                if resumed_recently && [ "$(attr_get)" = 1 ]; then
+                    # V1.2.6 (M6): plugged in while asleep: give asusd and the
+                    # firmware the same ~20 s after resume as a cut gets.
+                    log "just resumed: bringing the GPU back in ~$(resume_delay)s so asusd and the firmware settle"
+                    remember "waiting: just resumed (GPU back in ~$(resume_delay)s)"
+                    sysctl_ restart --no-block liberalis-dgpu-resume.timer >/dev/null 2>&1 || true
+                else
+                    bring_back --auto || rc=$?
+                    watch_cut_done
+                fi
+            fi
+            # V1.2.6.3 M-1: if pre-shutdown already cleared MARK and left
+            # cardwire-mode.prev, restore the mode on AC when attr is 0.
+            # No-op on battery, during shutdown, when MARK is set, or when
+            # dgpu_disable is still 1 with no Liberalis cut (S-1).
+            cardwire_back_if_stranded
+            [ "$(lp_on_ac && echo ac || echo battery)" = "$src" ] && break
+            [ "$pass" = 1 ] && log "the power source changed during this run (now $(lp_on_ac && echo AC || echo battery)); acting again"
+        done
+        exit "$rc"
+        ;;
+    restore)
+        need_root
+        dgpu_lock
+        bring_back
+        ;;
+    boot)
+        CMD=boot   # (pass 5, L-C)
+        need_root
+        dgpu_lock
+        if [ -e "$WATCH_PENDING" ] || enabled; then
+            boot_watch_begin || exit 0
+        fi
+        if lp_on_ac; then
+            if enabled || [ -e "$MARK" ]; then
+                [ "$(attr_get)" = 1 ] || [ -e "$MARK" ] && bring_back --auto
+            fi
+            cardwire_back
+        elif enabled; then
+            # Never cut at boot: two instances used to race asusd and the
+            # display manager, which left a black screen and no greeter logs.
+            defer_cut_until_graphical
+        fi
+        exit 0
+        ;;
+    shutdown)
+        need_root
+        CMD=shutdown
+        dgpu_lock 20 25
+        if [ -e "$MARK" ] || { enabled && [ "$(attr_get)" = 1 ]; }; then
+            # Leave the firmware with the GPU on, so the next boot can always use it.
+            # V1.2.6.3: if the early pre-shutdown write is still in the kernel,
+            # do not start a second one (that would stack two firmware waits).
+            if pre_shutdown_write_inflight; then
+                : # already logged (pid still running, or a named stuck kernel task)
+            elif system_is_stopping; then
+                # Unchanged: --no-wake, no rescan. A no-op if pre-shutdown
+                # already left dgpu_disable=0 (the usual case after 1.2.6.3).
+                bring_back --no-rescan
+            else
+                bring_back --auto
+            fi
+        fi
+        exit 0
+        ;;
+    pre-shutdown)
+        # liberalis-dgpu-pre-shutdown.service ExecStop. Only acts when the
+        # system is already stopping, so `systemctl stop` / rollback is a no-op.
+        need_root
+        CMD=pre-shutdown
+        dgpu_lock 20 25
+        if ! system_is_stopping; then
+            log "pre-shutdown: system is not stopping; nothing to do"
+            exit 0
+        fi
+        if [ -e "$MARK" ] || { enabled && [ "$(attr_get)" = 1 ]; }; then
+            persist_zero_early || true
+        else
+            log "pre-shutdown: nothing to persist (cutoff off or dgpu_disable already 0)"
+        fi
+        exit 0
+        ;;
+    resume-settle)
+        # V1.2.6.4: liberalis-dgpu-resume-settle.service (see resume_settle).
+        need_root
+        CMD=resume-settle
+        resume_settle
+        exit $?
+        ;;
+    sleep-pre)
+        need_root
+        CMD=sleep-pre
+        dgpu_lock 20 25
+        if lp_on_ac && { [ -e "$MARK" ] || { enabled && [ "$(attr_get)" = 1 ]; }; }; then
+            bring_back --auto
+        fi
+        exit 0
+        ;;
+    cardwire-sync)
+        need_root cardwire-sync
+        enabled || { echo "dGPU battery cutoff is off: Cardwire settings left alone"; exit 0; }
+        cardwire_quiet
+        ;;
+    enable)
+        need_root
+        dgpu_lock
+        attr_path >/dev/null || { echo "This laptop has no ASUS dgpu_disable switch; the dGPU battery cutoff cannot work here."; exit 3; }
+        mkdir -p "$(dirname "$CONF")"; echo on >"$CONF"
+        rm -f "$WATCH_DISABLED" "$WATCH_STRIKES" "$WATCH_PENDING" "$WATCH_CUT_DONE"
+        cut_fails_reset   # (pass 4, L-4) an explicit enable tries again
+        log "dGPU battery cutoff: ON (default is off)"
+        cardwire_quiet
+        sysctl_ enable liberalis-dgpu-cutoff.service >/dev/null 2>&1 || true
+        if lp_on_ac; then
+            log "On AC now: the GPU is cut off the next time you unplug."
+            remember "enabled (on AC: waits for unplug)"
+        elif ! graphical_settled; then
+            defer_cut_until_graphical
+        else
+            cut_off
+            watch_cut_done
+        fi
+        ;;
+    disable)
+        need_root
+        dgpu_lock
+        mkdir -p "$(dirname "$CONF")"; echo off >"$CONF"
+        rm -f "$WATCH_DISABLED" "$WATCH_STRIKES" "$WATCH_PENDING" "$WATCH_CUT_DONE"
+        log "dGPU battery cutoff: OFF"
+        sysctl_ stop liberalis-dgpu-retry.timer >/dev/null 2>&1 || true
+        sysctl_ stop liberalis-dgpu-after-graphical.timer >/dev/null 2>&1 || true
+        rc=0
+        if [ -e "$MARK" ]; then
+            bring_back --auto || rc=$?
+        elif [ "$(attr_get)" = 1 ]; then
+            log "dgpu_disable is 1 but Liberalis did not set it (another tool did); left alone. Bring the GPU back with: sudo liberalis-power dgpu-restore"
+        fi
+        cardwire_restore
+        [ "$rc" -eq 0 ] && remember "disabled"
+        exit "$rc"
+        ;;
+    session-reached)
+        # No root. User autostart (liberalis-session-up) writes the flag;
+        # a systemd path unit then runs session-up as root (apply + TDP + watch).
+        write_session_reached
+        if [ -n "$TESTING" ] || [ "$(id -u)" -eq 0 ]; then
+            watch_clear
+        fi
+        exit 0
+        ;;
+    session-up)
+        # Root: the user session is up. Finish a deferred cut, refresh last
+        # result (do not leave "waiting: desktop not up yet"), re-apply TDP.
+        need_root
+        # V1.2.5: only after the user session wrote the flag (session-reached).
+        # Never write it here: the path unit also fires at boot.
+        if ! session_flag_reached; then
+            log "session-up: the desktop session has not written the session flag yet; nothing to do"
+            exit 0
+        fi
+        dgpu_lock
+        watch_clear
+        rc=0
+        if enabled && ! lp_on_ac; then
+            if graphical_settled; then
+                cut_off || rc=$?
+                watch_cut_done
+            else
+                defer_cut_until_graphical
+            fi
+        fi
+        # V1.2.6.3 M-1 (pass 2): same leftover-mode heal as apply, on AC only.
+        cardwire_back_if_stranded
+        tdp_reapply || true
+        exit "$rc"
+        ;;
+    watch-clear)
+        need_root
+        watch_clear
+        exit 0
+        ;;
+    -h|--help|help) sed -n '2,113p' "$0" | sed 's/^# \{0,1\}//' ;;
+    *) echo "usage: $0 status|enable|disable|apply|restore|boot|shutdown|pre-shutdown|resume-settle|sleep-pre|session-reached|session-up|watch-clear" >&2; exit 2 ;;
+esac

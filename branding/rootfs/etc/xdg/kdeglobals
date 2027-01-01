@@ -1,0 +1,9 @@
+[KDE]
+LookAndFeelPackage=org.liberalis.desktop
+
+[General]
+ColorScheme=BreezeDark
+AccentColor=224,33,138
+
+[Icons]
+Theme=breeze-dark

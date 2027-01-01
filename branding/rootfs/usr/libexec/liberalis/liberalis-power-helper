@@ -1,0 +1,52 @@
+#!/bin/bash
+# liberalis-power-helper: privileged actions for the Liberalis Power app (V1.2.4).
+# Run through pkexec (polkit action org.liberalis.power.manage). Accepts only
+# the fixed action names below, one per call, and runs the matching
+# liberalis-power command as root. Nothing else is reachable through it.
+#
+#   pkexec /usr/libexec/liberalis/liberalis-power-helper [--dry-run] ACTION
+#
+#   dgpu-cutoff-on | dgpu-cutoff-off   NVIDIA GPU off on battery (liberalis-power dgpu-cutoff on|off)
+#   dgpu-restore                       NVIDIA GPU back now (liberalis-power dgpu-restore)
+#   tdp-on | tdp-off                   battery TDP limit (liberalis-power tdp on|off)
+#   desktop-radeon-on | desktop-radeon-off   desktop on the Radeon iGPU only
+#
+# Output ends with "RESULT_OK ACTION" or "RESULT_FAIL ACTION rc=N".
+# Test hook: LIBERALIS_POWER_HELPER_CLI (the liberalis-power to run).
+set -uo pipefail
+export LC_ALL=C
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+CLI=${LIBERALIS_POWER_HELPER_CLI:-/usr/bin/liberalis-power}
+# pkexec clears the environment; only honour the test hook when not root.
+[ "$(id -u)" -eq 0 ] && CLI=/usr/bin/liberalis-power
+
+dry=0
+if [ "${1:-}" = --dry-run ]; then dry=1; shift; fi
+action=${1:-}
+[ "$#" -le 1 ] || { echo "ERROR one action per call" >&2; exit 2; }
+
+case "$action" in
+    dgpu-cutoff-on)     args=(dgpu-cutoff on) ;;
+    dgpu-cutoff-off)    args=(dgpu-cutoff off) ;;
+    dgpu-restore)       args=(dgpu-restore) ;;
+    tdp-on)             args=(tdp on) ;;
+    tdp-off)            args=(tdp off) ;;
+    desktop-radeon-on)  args=(desktop-radeon on) ;;
+    desktop-radeon-off) args=(desktop-radeon off) ;;
+    ""|-h|--help) sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+    *) echo "ERROR unknown action: $action" >&2; echo "RESULT_FAIL $action rc=2"; exit 2 ;;
+esac
+
+if [ "$dry" -eq 1 ]; then
+    echo "would run: liberalis-power ${args[*]}"
+    echo "RESULT_OK $action"
+    exit 0
+fi
+if [ "$(id -u)" -ne 0 ] && [ -z "${LIBERALIS_POWER_HELPER_CLI:-}" ]; then
+    echo "ERROR run through pkexec (needs root)" >&2; echo "RESULT_FAIL $action rc=1"; exit 1
+fi
+"$CLI" "${args[@]}" 2>&1
+rc=$?
+if [ "$rc" -eq 0 ]; then echo "RESULT_OK $action"; else echo "RESULT_FAIL $action rc=$rc"; fi
+exit "$rc"

@@ -1,0 +1,60 @@
+{
+    // LiberalisOS system-wide fastfetch config.
+    // User configs (~/.config/fastfetch/config.jsonc) override this file.
+    // Fastfetch searches, in order: $XDG_CONFIG_HOME/fastfetch/, ~/.config/fastfetch/,
+    // ~/fastfetch/, $XDG_CONFIG_DIRS, /etc/xdg/fastfetch/, then /etc/fastfetch/.
+    //
+    // This preset uses the hand-tuned ASCII/Unicode mark (slash + wind streaks).
+    // For the PNG mark (kitty / sixel / iterm / chafa):  fastfetch -c image
+    "$schema": "https://github.com/fastfetch-cli/fastfetch/raw/dev/doc/json_schema.json",
+    "logo": {
+        "type": "file",
+        "source": "/usr/share/liberalis/fastfetch/logo.txt",
+        "color": {
+            "1": "#E0218A", // slash (brand magenta)
+            "2": "#E6E6E6"  // wind streaks
+        },
+        "padding": {
+            "top": 1,
+            "left": 1,
+            "right": 3
+        }
+    },
+    "display": {
+        "separator": ": ",
+        "brightColor": false,
+        "color": {
+            "keys": "#E0218A",
+            "title": "#E0218A",
+            "separator": "#9A9A9A",
+            "output": "#E6E6E6"
+        },
+        "key": {
+            "width": 16
+        }
+    },
+    "modules": [
+        "title",
+        "separator",
+        {
+            "type": "os",
+            "key": "OS"
+            // Default format is "{pretty-name} {arch}", e.g.
+            // "LiberalisOS 45 (Zephyr) x86_64" from /etc/os-release.
+        },
+        { "type": "host",          "key": "Host" },
+        { "type": "kernel",        "key": "Kernel" },
+        { "type": "uptime",        "key": "Uptime" },
+        { "type": "packages",      "key": "Packages" },
+        { "type": "shell",         "key": "Shell" },
+        { "type": "de",            "key": "DE" },
+        { "type": "wm",            "key": "WM" },
+        { "type": "terminal",      "key": "Terminal" },
+        { "type": "cpu",           "key": "CPU" },
+        { "type": "gpu",           "key": "GPU" },
+        { "type": "memory",        "key": "Memory" },
+        { "type": "disk",          "key": "Disk", "folders": "/" },
+        { "type": "battery",       "key": "Battery" },
+        { "type": "poweradapter",  "key": "Power Adapter" }
+    ]
+}

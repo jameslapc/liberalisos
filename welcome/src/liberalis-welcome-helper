@@ -1,0 +1,2680 @@
+#!/bin/bash
+# liberalis-welcome-helper — privileged installer for Liberalis Welcome.
+#
+# Called through pkexec (org.liberalis.welcome.policy). It accepts only a
+# subcommand and a hardcoded whitelist of add-on IDs. It never takes package
+# names, paths, repository URLs, or other free-form input from the caller.
+#
+# Usage:
+#   liberalis-welcome-helper [--dry-run] install [ID ...]
+#   liberalis-welcome-helper [--dry-run] upgrade            (dnf upgrade --refresh)
+#   liberalis-welcome-helper [--dry-run] set-hostname NAME  (RFC 1123 label only)
+#   liberalis-welcome-helper [--dry-run] wake-dgpu          (ASUS dgpu_disable=0 + PCI rescan)
+#   liberalis-welcome-helper dgpu-status
+#   liberalis-welcome-helper [--dry-run] verify-undervolt   (liberalis-undervolt verify)
+#   liberalis-welcome-helper [--dry-run] boot-previous-kernel (one-time, next boot)
+#
+# V1.1: every privileged run is also written to
+# /var/log/liberalis-welcome/<action>-<timestamp>.log; the first output line
+# is "LOGFILE <path>". Terra options install one dnf transaction each.
+#
+# power-asusctl / power-tuned-ppd pick which daemon owns the ACPI
+# platform_profile and CPU EPP (only one may be given). See
+# set_power_manager_* below and welcome/README.md "Power profile manager".
+# V1.2: power-asusctl is the TuneD + asusd hybrid (TuneD runs the
+# liberalis-battery / liberalis-ac device profiles; asusd keeps the CPU side).
+# dgpu-cutoff-on / dgpu-cutoff-off (V1.2.1) switch the opt-in dGPU battery
+# cutoff (liberalis-dgpu-cutoff enable|disable; only one may be given).
+# bluetooth-boot-on / bluetooth-boot-off set whether Bluetooth is switched on
+# at boot (only one may be given; see set_bluetooth_boot).
+#   liberalis-welcome-helper [--dry-run] status
+#
+# For nvidia, nvidia-current, nvidia-615, or nvidia-580xx with Secure Boot,
+# the helper may print
+#   STATUS NEED_MOK_PASSWORD
+# then a line READY_FOR_MOK_PASSWORD, and read one password line from stdin
+# (the UI sends it once; it is never logged or put in argv).
+#
+# Exit codes: 0 ok, 2 no network, 3 install/service failure, 4 bad usage / IDs.
+set -euo pipefail
+
+# Build shown in the helper log; keep in step with catalog.BUILD_LABEL
+# (run-tests.sh checks they match).
+HELPER_BUILD="V1.2.4"
+
+export LC_ALL=C
+# Merge stderr so the UI can stream one pipe. Never enable xtrace: it could
+# leak a MOK password if one is in memory.
+set +x
+exec 2>&1
+
+# Keep this list in sync with welcome/src/catalog.py (checked by run-tests.sh).
+ALLOWED_IDS="asusctl cardwire scopebuddy xonedo tdp-control multimedia steam nvidia nvidia-current nvidia-615 nvidia-580xx snapshots power-asusctl power-tuned-ppd undervolt-5 undervolt-10 undervolt-15 undervolt-reset aura-magenta libreoffice browser-firefox browser-chrome browser-edge browser-vivaldi browser-opera browser-chromium browser-falkon browser-brave browser-librewolf browser-mullvad browser-tor browser-waterfox browser-zen browser-floorp browser-ungoogled remove-firefox ogc-kernel bluetooth-boot-on bluetooth-boot-off dgpu-cutoff-on dgpu-cutoff-off"
+# undervolt-N needs Terra for akmod-ryzen_smu (ryzenadj itself comes from a COPR, see install_undervolt).
+TERRA_IDS="asusctl cardwire scopebuddy xonedo tdp-control undervolt-5 undervolt-10 undervolt-15"
+
+TERRA_KEY_DEFAULT=/usr/share/liberalis-welcome/RPM-GPG-KEY-terra45
+# Terra 45 signing key, fetched from https://repos.fyralabs.com/terra45/key.asc
+# on 2026-11-14. Fingerprint: C2AC 0212 4AF1 14F0 8659 2E3C 8DDE 7D14 C1C2 3D8C
+TERRA_FPR="C2AC02124AF114F086592E3C8DDE7D14C1C23D8C"
+
+RF_FREE_KEY_DEFAULT=/usr/share/liberalis-welcome/RPM-GPG-KEY-rpmfusion-free-fedora-2020
+RF_NONFREE_KEY_DEFAULT=/usr/share/liberalis-welcome/RPM-GPG-KEY-rpmfusion-nonfree-fedora-2020
+# RPM Fusion "2020" keys from download1.rpmfusion.org, checked 2026-11-14.
+RF_FREE_FPR="E9A491A3DE247814E7E067EAE06F8ECDD651FF2E"
+RF_NONFREE_FPR="79BDB88F9BBF73910FD4095B6A2AF96194843C65"
+
+MOK_CERT=/etc/pki/akmods/certs/public_key.der
+MOK_DONE=0
+
+# ryzenadj is not in Fedora, Terra or RPM Fusion (checked F45 metadata
+# 2026-11-14). It comes from the COPR shdwchn10/ryzenadj (fedora-45-x86_64:
+# ryzenadj 0.18.0^20260220.527cacc-1.fc45, which has Strix Point Curve
+# Optimizer support). The repo file only allows the ryzenadj package
+# (includepkgs), so nothing else can come from that COPR; ryzen_smu and its
+# akmod come from Terra. Key fetched 2026-11-14 from
+# https://download.copr.fedorainfracloud.org/results/shdwchn10/ryzenadj/pubkey.gpg
+COPR_RYZENADJ_KEY_DEFAULT=/usr/share/liberalis-welcome/RPM-GPG-KEY-copr-shdwchn10-ryzenadj
+COPR_RYZENADJ_FPR="4D8F5017545E3756742B193B09531E62A665DFEE"
+COPR_RYZENADJ_URL="https://download.copr.fedorainfracloud.org/results/shdwchn10/ryzenadj/"
+COPR_RYZENADJ_REPO=/etc/yum.repos.d/liberalis-copr-ryzenadj.repo
+UNDERVOLT_CLI=${LIBERALIS_WELCOME_UNDERVOLT_CLI:-/usr/bin/liberalis-undervolt}
+
+usage() {
+    echo "Usage: $0 [--dry-run] install [ID ...]" >&2
+    echo "       $0 [--dry-run] status" >&2
+    echo "       $0 [--dry-run] upgrade | set-hostname NAME | wake-dgpu | dgpu-status | verify-undervolt | boot-previous-kernel" >&2
+    echo "IDs (whitelist): $ALLOWED_IDS" >&2
+}
+
+say() { printf '%s\n' "$*"; }
+
+is_in() {
+    local needle=$1 item
+    shift
+    for item in "$@"; do
+        if [ "$item" = "$needle" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+is_allowed_id() {
+    # shellcheck disable=SC2086
+    is_in "$1" $ALLOWED_IDS
+}
+
+# Package names are hardcoded here, never taken from the user.
+append_for_id() {
+    local id=$1
+    case "$id" in
+        asusctl)
+            PKGS+=(asusctl asusctl-rog-gui)
+            # asusctl 6.5.0 README "Service management": enable both on Fedora.
+            SVCS+=(asusd.service asus-shutdown.service)
+            ;;
+        cardwire)
+            PKGS+=(cardwire cardwire-gui)
+            SVCS+=(cardwired.service)
+            ;;
+        scopebuddy)
+            PKGS+=(ScopeBuddy)
+            ;;
+        xonedo)
+            PKGS+=(xonedo)
+            ;;
+        tdp-control)
+            PKGS+=(plasma-applet-tdp-control steamos-manager)
+            # steamos-manager.service is NOT added to SVCS: it is only enabled
+            # on hardware steamos-manager itself lists (see
+            # enable_steamos_manager_if_supported). Elsewhere it stays
+            # D-Bus-activatable and does not fail at every boot.
+            ;;
+        steam)
+            WANT_STEAM=1
+            ;;
+        multimedia)
+            WANT_MULTIMEDIA=1
+            ;;
+        nvidia|nvidia-current)
+            WANT_NVIDIA=1
+            NVIDIA_BRANCH=current
+            ;;
+        nvidia-615)
+            WANT_NVIDIA=1
+            NVIDIA_BRANCH=615
+            ;;
+        nvidia-580xx)
+            WANT_NVIDIA=1
+            NVIDIA_BRANCH=580xx
+            ;;
+        snapshots)
+            WANT_SNAPSHOTS=1
+            ;;
+        power-asusctl)
+            WANT_POWER=asusctl
+            ;;
+        power-tuned-ppd)
+            WANT_POWER=tuned-ppd
+            ;;
+        undervolt-5|undervolt-10|undervolt-15)
+            WANT_UNDERVOLT="-${id#undervolt-}"
+            ;;
+        undervolt-reset)
+            WANT_UNDERVOLT=reset
+            ;;
+        aura-magenta)
+            WANT_AURA=1
+            ;;
+        libreoffice)
+            WANT_LIBREOFFICE=1
+            ;;
+        browser-*)
+            BROWSER_SEL+=("$id")
+            ;;
+        remove-firefox)
+            WANT_REMOVE_FIREFOX=1
+            ;;
+        ogc-kernel)
+            WANT_OGC=1
+            ;;
+        bluetooth-boot-on)
+            WANT_BT_BOOT=on
+            ;;
+        bluetooth-boot-off)
+            WANT_BT_BOOT=off
+            ;;
+        dgpu-cutoff-on)
+            WANT_DGPU_CUTOFF=on
+            ;;
+        dgpu-cutoff-off)
+            WANT_DGPU_CUTOFF=off
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+fedora_releasever() {
+    # Liberalis VERSION_ID tracks Fedora (45), but keep using LIBERALIS_FEDORA_VERSION_ID / rpm -E %fedora
+    # so a future Liberalis point release can never break the Fedora repo URLs.
+    local ver=""
+    if command -v rpm >/dev/null 2>&1; then
+        ver=$(rpm -E '%fedora' 2>/dev/null || true)
+        case "$ver" in
+            ''|'%fedora'|*'%'*) ver="" ;;
+        esac
+    fi
+    if [ -z "$ver" ] && [ -r /etc/os-release ]; then
+        # shellcheck disable=SC1091
+        ver=$(. /etc/os-release; printf '%s' "${LIBERALIS_FEDORA_VERSION_ID:-}")
+    fi
+    if [ -z "$ver" ]; then
+        ver=45
+    fi
+    case "$ver" in
+        [0-9]|[0-9][0-9]|[0-9][0-9][0-9]) ;;
+        *) ver=45 ;;
+    esac
+    printf '%s' "$ver"
+}
+
+dnf_cmd() {
+    if command -v dnf5 >/dev/null 2>&1; then
+        printf '%s' dnf5
+    elif command -v dnf >/dev/null 2>&1; then
+        printf '%s' dnf
+    else
+        return 1
+    fi
+}
+
+check_network() {
+    local url=$1
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsI --connect-timeout 5 --max-time 8 "$url" >/dev/null
+        return $?
+    fi
+    if command -v python3 >/dev/null 2>&1; then
+        python3 - "$url" <<'PY'
+import sys, urllib.request
+try:
+    urllib.request.urlopen(sys.argv[1], timeout=8)
+except Exception:
+    sys.exit(1)
+PY
+        return $?
+    fi
+    return 0
+}
+
+# PCI class 0x03xxxx (display / 3D) and a vendor id like 0x10de.
+pci_has_display_vendor() {
+    local want=$1 d vend cls
+    if [ -n "${LIBERALIS_WELCOME_PCI_VENDORS:-}" ]; then
+        local item
+        IFS=', ' read -r -a _vendors <<<"${LIBERALIS_WELCOME_PCI_VENDORS}"
+        for item in "${_vendors[@]}"; do
+            item=${item#0x}
+            item=${item#0X}
+            if [ "$(printf '%s' "$item" | tr 'A-F' 'a-f')" = "${want#0x}" ]; then
+                return 0
+            fi
+        done
+        return 1
+    fi
+    for d in /sys/bus/pci/devices/*; do
+        [ -f "$d/vendor" ] && [ -f "$d/class" ] || continue
+        vend=$(cat "$d/vendor" 2>/dev/null || true)
+        cls=$(cat "$d/class" 2>/dev/null || true)
+        case "$cls" in
+            0x03*|0X03*) ;;
+            *) continue ;;
+        esac
+        case "$vend" in
+            "$want"|"$(printf '%s' "$want" | tr 'A-F' 'a-f')"|"$(printf '%s' "$want" | tr 'a-f' 'A-F')")
+                return 0
+                ;;
+        esac
+    done
+    return 1
+}
+
+has_nvidia_gpu() { pci_has_display_vendor 0x10de; }
+has_amd_gpu()    { pci_has_display_vendor 0x1002; }
+has_intel_gpu()  { pci_has_display_vendor 0x8086; }
+
+sb_state() {
+    case "${LIBERALIS_WELCOME_SECURE_BOOT:-}" in
+        1|true|yes|enabled)  printf '%s' enabled; return ;;
+        0|false|no|disabled) printf '%s' disabled; return ;;
+    esac
+    if command -v mokutil >/dev/null 2>&1; then
+        local out
+        out=$(mokutil --sb-state 2>/dev/null || true)
+        if printf '%s' "$out" | grep -qi 'enabled'; then
+            printf '%s' enabled
+        elif printf '%s' "$out" | grep -qi 'disabled'; then
+            printf '%s' disabled
+        else
+            printf '%s' unknown
+        fi
+    else
+        printf '%s' unknown
+    fi
+}
+
+import_key() {
+    local key=$1 expected=$2 label=$3
+    if [ ! -s "$key" ]; then
+        say "STATUS Warning: $label key not found at $key"
+        return 1
+    fi
+    if command -v gpg >/dev/null 2>&1; then
+        local fpr
+        fpr=$(gpg --batch --with-colons --show-keys "$key" 2>/dev/null \
+            | awk -F: '/^fpr:/{print $10; exit}')
+        if [ -n "$fpr" ] && [ "$fpr" != "$expected" ]; then
+            say "ERROR $label key fingerprint $fpr does not match $expected"
+            return 1
+        fi
+    fi
+    if [ "$DRY_RUN" -eq 1 ]; then
+        say "STATUS Would import $label RPM GPG key"
+        return 0
+    fi
+    if command -v rpm >/dev/null 2>&1; then
+        say "STATUS Importing $label signing key"
+        rpm --import "$key"
+    else
+        say "STATUS Warning: rpm not available, cannot import the $label key"
+        return 1
+    fi
+}
+
+install_terra_release() {
+    local releasever=$1
+    local repo_url="https://repos.fyralabs.com/terra${releasever}/"
+    if command -v rpm >/dev/null 2>&1 && rpm -q terra-release >/dev/null 2>&1; then
+        say "STATUS terra-release is already installed"
+        return 0
+    fi
+    if [ "$DRY_RUN" -eq 1 ]; then
+        say "STATUS Would install terra-release from $repo_url"
+        return 0
+    fi
+    local dnf
+    dnf=$(dnf_cmd) || { say "ERROR dnf is not installed"; return 1; }
+    say "STATUS Installing terra-release"
+    "$dnf" -y --setopt=install_weak_deps=False \
+        --repofrompath "terra,${repo_url}" \
+        install terra-release
+}
+
+install_rpmfusion_release() {
+    local releasever=$1
+    local free_url="https://download1.rpmfusion.org/free/fedora/rpmfusion-free-release-${releasever}.noarch.rpm"
+    local nonfree_url="https://download1.rpmfusion.org/nonfree/fedora/rpmfusion-nonfree-release-${releasever}.noarch.rpm"
+    local need=0
+    if ! command -v rpm >/dev/null 2>&1 || ! rpm -q rpmfusion-free-release >/dev/null 2>&1; then
+        need=1
+    fi
+    if ! command -v rpm >/dev/null 2>&1 || ! rpm -q rpmfusion-nonfree-release >/dev/null 2>&1; then
+        need=1
+    fi
+    if [ "$need" -eq 0 ]; then
+        say "STATUS RPM Fusion free+nonfree release packages are already installed"
+        return 0
+    fi
+    if [ "$DRY_RUN" -eq 1 ]; then
+        say "STATUS Would install $free_url"
+        say "STATUS Would install $nonfree_url"
+        return 0
+    fi
+    local dnf
+    dnf=$(dnf_cmd) || { say "ERROR dnf is not installed"; return 1; }
+    say "STATUS Installing RPM Fusion free+nonfree release packages"
+    # Host and path are hardcoded; only the numeric releasever is substituted.
+    "$dnf" -y --setopt=install_weak_deps=False install "$free_url" "$nonfree_url" || return 1
+    # AppStream data lets Plasma Discover list RPM Fusion apps (Steam, etc.).
+    # rpmfusion-{free,nonfree}-appstream-data 45-1 (RPM Fusion F45, 2026-11-14).
+    "$dnf" -y --setopt=install_weak_deps=False install \
+        rpmfusion-free-appstream-data rpmfusion-nonfree-appstream-data \
+        || say "STATUS Warning: RPM Fusion AppStream data not installed (Discover may not list RPM Fusion apps)"
+    return 0
+}
+
+install_packages() {
+    if [ "$#" -eq 0 ]; then
+        return 0
+    fi
+    if [ "$DRY_RUN" -eq 1 ]; then
+        local p
+        for p in "$@"; do
+            if is_fake_fail "$p"; then
+                say "ERROR (simulated) dnf install failed for: $*"
+                return 1
+            fi
+        done
+        say "STATUS Would install packages: $*"
+        return 0
+    fi
+    local dnf
+    dnf=$(dnf_cmd) || { say "ERROR dnf is not installed"; return 1; }
+    say "STATUS Installing packages: $*"
+    "$dnf" -y --setopt=install_weak_deps=False install "$@"
+}
+
+dnf_swap() {
+    # dnf swap <from> <to> [--allowerasing]
+    if [ "$DRY_RUN" -eq 1 ]; then
+        if is_fake_fail "${2:-}"; then
+            say "ERROR (simulated) dnf swap $* failed"
+            return 1
+        fi
+        say "STATUS Would: dnf swap $*"
+        return 0
+    fi
+    local dnf
+    dnf=$(dnf_cmd) || { say "ERROR dnf is not installed"; return 1; }
+    say "STATUS Running: dnf swap $*"
+    "$dnf" -y swap "$@"
+}
+
+dnf_install_group() {
+    if [ "$DRY_RUN" -eq 1 ]; then
+        say "STATUS Would: dnf install $*"
+        return 0
+    fi
+    local dnf
+    dnf=$(dnf_cmd) || { say "ERROR dnf is not installed"; return 1; }
+    say "STATUS Running: dnf install $*"
+    "$dnf" -y install "$@"
+}
+
+pkg_installed() {
+    command -v rpm >/dev/null 2>&1 && rpm -q "$1" >/dev/null 2>&1
+}
+
+# Units with no [Install] section ("static") cannot be enabled. asusd is one:
+# its udev rule (99-asusd.rules) starts it on supported ASUS laptops. For
+# those we start the unit now instead of failing the whole step (V1 bug).
+STATIC_UDEV_UNITS="asusd.service"
+unit_file_state() {
+    systemctl show -p UnitFileState --value "$1" 2>/dev/null || true
+}
+enable_services() {
+    local unit rc=0 state
+    for unit in "$@"; do
+        if [ "$DRY_RUN" -eq 1 ]; then
+            # shellcheck disable=SC2086
+            if is_in "$unit" $STATIC_UDEV_UNITS; then
+                say "STATUS Would start $unit (static unit: no [Install] section; udev starts it at boot on ASUS laptops)"
+            else
+                say "STATUS Would enable $unit"
+            fi
+            continue
+        fi
+        if command -v systemctl >/dev/null 2>&1 \
+            && systemctl cat "$unit" >/dev/null 2>&1; then
+            state=$(unit_file_state "$unit")
+            case "$state" in
+                static|indirect|generated|transient)
+                    say "STATUS $unit is '$state' (it cannot be enabled; it is started automatically). Starting it now."
+                    if systemctl start "$unit"; then
+                        say "RESULT_OK service:$unit (running; starts automatically at boot)"
+                    else
+                        say "STATUS $unit did not start; see: journalctl -b -u $unit"
+                        say "RESULT_FAIL service:$unit"
+                        rc=1
+                    fi
+                    ;;
+                *)
+                    say "STATUS Enabling $unit"
+                    if systemctl enable --now "$unit"; then
+                        say "RESULT_OK service:$unit"
+                    else
+                        say "RESULT_FAIL service:$unit"
+                        rc=1
+                    fi
+                    ;;
+            esac
+        else
+            say "STATUS Warning: $unit not found after install; skipped enable"
+            say "RESULT_FAIL service:$unit"
+            rc=1
+        fi
+    done
+    return $rc
+}
+
+report_packages() {
+    local pkg
+    for pkg in "$@"; do
+        if [ "$DRY_RUN" -eq 1 ]; then
+            if is_fake_fail "$pkg"; then
+                say "RESULT_FAIL package:$pkg (dry-run, simulated)"
+            else
+                say "RESULT_OK package:$pkg (dry-run)"
+            fi
+            continue
+        fi
+        if pkg_installed "$pkg"; then
+            say "RESULT_OK package:$pkg"
+        else
+            say "RESULT_FAIL package:$pkg"
+        fi
+    done
+}
+
+
+root_fstype() {
+    if [ -n "${LIBERALIS_WELCOME_ROOT_FSTYPE:-}" ]; then
+        printf '%s' "$LIBERALIS_WELCOME_ROOT_FSTYPE"
+        return
+    fi
+    if command -v findmnt >/dev/null 2>&1; then
+        findmnt -no FSTYPE /
+        return
+    fi
+    printf '%s' unknown
+}
+
+is_root_btrfs() {
+    [ "$(root_fstype)" = "btrfs" ]
+}
+
+# Official DNF4 plugin python3-dnf-plugin-snapper still exists on Fedora 45
+# (4.1.2-13.fc45) but dnf5 does not load it. Snapshot-on-transaction for dnf5
+# is done with libdnf5-plugin-actions (5.4.6.0 on F45) plus an actions file.
+# grub-btrfs is not packaged for release 45 (main repos or Terra); we skip it and say so.
+install_snapshots() {
+    local rc=0
+    say "STATUS Configuring automatic Btrfs snapshots (snapper)"
+    if ! is_root_btrfs; then
+        say "ERROR Automatic snapshots need Btrfs on /. Detected: $(root_fstype)"
+        say "RESULT_FAIL snapshots:not-btrfs"
+        return 1
+    fi
+
+    if ! install_packages snapper libdnf5-plugin-actions btrfs-assistant; then
+        say "RESULT_FAIL package:snapper"
+        rc=1
+        return $rc
+    fi
+    say "RESULT_OK package:snapper"
+    say "RESULT_OK package:libdnf5-plugin-actions"
+    say "RESULT_OK package:btrfs-assistant"
+    say "STATUS Skipping grub-btrfs: it is not packaged for release ${RELEASEVER} (neither in the main repositories nor in Terra). Rollback is still possible with Btrfs Assistant (set the default subvolume). A GRUB snapshot submenu is not installed."
+
+    if [ "$DRY_RUN" -eq 1 ]; then
+        if [ -d /.snapshots ]; then
+            say "STATUS Would run: snapper -c root create-config /  (/.snapshots already exists; would keep it if create-config refuses)"
+        else
+            say "STATUS Would run: snapper -c root create-config /"
+        fi
+        say "STATUS Would set NUMBER_LIMIT=10 and TIMELINE_CREATE=no"
+        say "STATUS Would enable snapper-cleanup.timer (timeline timer stays off)"
+        say "STATUS Would install dnf5 hooks at /etc/dnf/libdnf5-plugins/actions.d/snapper.actions"
+        say "STATUS /home is a separate subvolume on a default install and is not included"
+        return 0
+    fi
+
+    if [ -f /etc/snapper/configs/root ]; then
+        say "STATUS snapper config 'root' already exists; updating limits only"
+    else
+        if snapper -c root create-config /; then
+            say "RESULT_OK snapper-config"
+        elif [ -d /.snapshots ]; then
+            say "STATUS create-config failed and /.snapshots already exists; writing a config that uses it"
+            if ! write_snapper_root_config; then
+                say "RESULT_FAIL snapper-config"
+                return 1
+            fi
+            say "RESULT_OK snapper-config-existing-snapshots"
+        else
+            say "RESULT_FAIL snapper-config"
+            return 1
+        fi
+    fi
+
+    if snapper -c root set-config NUMBER_LIMIT=10 NUMBER_LIMIT_IMPORTANT=5 TIMELINE_CREATE=no NUMBER_CLEANUP=yes; then
+        say "RESULT_OK snapper-limits"
+    else
+        say "RESULT_FAIL snapper-limits"
+        rc=1
+    fi
+
+    if command -v systemctl >/dev/null 2>&1; then
+        say "STATUS Enabling snapper-cleanup.timer"
+        if systemctl enable --now snapper-cleanup.timer; then
+            say "RESULT_OK service:snapper-cleanup.timer"
+        else
+            say "RESULT_FAIL service:snapper-cleanup.timer"
+            rc=1
+        fi
+        # Do not enable snapper-timeline.timer; TIMELINE is off by default.
+        if systemctl cat grub-btrfsd.service >/dev/null 2>&1; then
+            say "STATUS grub-btrfsd.service is present; enabling it"
+            if systemctl enable --now grub-btrfsd.service; then
+                say "RESULT_OK service:grub-btrfsd.service"
+            else
+                say "RESULT_FAIL service:grub-btrfsd.service"
+            fi
+        fi
+    fi
+
+    if ! write_dnf_snapper_hooks; then
+        say "RESULT_FAIL dnf5-snapper-hooks"
+        rc=1
+    else
+        say "RESULT_OK dnf5-snapper-hooks"
+    fi
+    return $rc
+}
+
+write_snapper_root_config() {
+    local cfgdir=/etc/snapper/configs
+    local cfg=$cfgdir/root
+    local sysconfig=/etc/sysconfig/snapper
+    mkdir -p "$cfgdir"
+    if [ -f /usr/share/snapper/config-templates/default ]; then
+        cp /usr/share/snapper/config-templates/default "$cfg"
+    else
+        cat > "$cfg" <<'CFG'
+SUBVOLUME="/"
+FSTYPE="btrfs"
+NUMBER_CLEANUP="yes"
+NUMBER_LIMIT="10"
+NUMBER_LIMIT_IMPORTANT="5"
+TIMELINE_CREATE="no"
+TIMELINE_CLEANUP="yes"
+CFG
+    fi
+    # Force the subvolume and fstype even if we started from the template.
+    if grep -q '^SUBVOLUME=' "$cfg"; then
+        sed -i 's|^SUBVOLUME=.*|SUBVOLUME="/"|' "$cfg"
+    else
+        printf 'SUBVOLUME="/"\n' >> "$cfg"
+    fi
+    if grep -q '^FSTYPE=' "$cfg"; then
+        sed -i 's|^FSTYPE=.*|FSTYPE="btrfs"|' "$cfg"
+    else
+        printf 'FSTYPE="btrfs"\n' >> "$cfg"
+    fi
+    mkdir -p /etc/sysconfig
+    if [ -f "$sysconfig" ]; then
+        if grep -q '^SNAPPER_CONFIGS=' "$sysconfig"; then
+            if ! grep -E '^SNAPPER_CONFIGS=.*\broot\b' "$sysconfig" >/dev/null; then
+                sed -i 's|^SNAPPER_CONFIGS="\([^"]*\)"|SNAPPER_CONFIGS="\1 root"|' "$sysconfig"
+            fi
+        else
+            printf 'SNAPPER_CONFIGS="root"\n' >> "$sysconfig"
+        fi
+    else
+        printf 'SNAPPER_CONFIGS="root"\n' > "$sysconfig"
+    fi
+}
+
+write_dnf_snapper_hooks() {
+    mkdir -p /usr/libexec/liberalis /etc/dnf/libdnf5-plugins/actions.d
+    cat > /usr/libexec/liberalis/dnf-snapper-pre <<'EOF'
+#!/bin/bash
+# Create a snapper pre snapshot before a dnf5 transaction. No-op if unconfigured.
+set -euo pipefail
+[ -f /etc/snapper/configs/root ] || exit 0
+command -v snapper >/dev/null 2>&1 || exit 0
+snapper -c root create -t pre -p -c number -d "dnf transaction" > /run/snapper-dnf-pre
+EOF
+    cat > /usr/libexec/liberalis/dnf-snapper-post <<'EOF'
+#!/bin/bash
+# Create the matching snapper post snapshot after a dnf5 transaction.
+set -euo pipefail
+[ -s /run/snapper-dnf-pre ] || exit 0
+[ -f /etc/snapper/configs/root ] || exit 0
+command -v snapper >/dev/null 2>&1 || exit 0
+snapper -c root create -t post --pre-number "$(cat /run/snapper-dnf-pre)" -c number -d "dnf transaction"
+rm -f /run/snapper-dnf-pre
+EOF
+    chmod 0755 /usr/libexec/liberalis/dnf-snapper-pre /usr/libexec/liberalis/dnf-snapper-post
+    cat > /etc/dnf/libdnf5-plugins/actions.d/snapper.actions <<'EOF'
+# Snapshot before and after every dnf5 transaction.
+# Format: callback:package_filter:direction:options:command
+# See man libdnf5-actions. python3-dnf-plugin-snapper is DNF4-only.
+pre_transaction::::/usr/libexec/liberalis/dnf-snapper-pre
+post_transaction::::/usr/libexec/liberalis/dnf-snapper-post
+EOF
+    chmod 0644 /etc/dnf/libdnf5-plugins/actions.d/snapper.actions
+}
+
+# ---- steamos-manager (TDP Control applet) ------------------------------------
+# steamos-manager 26.4.1 (Terra) only knows the handhelds listed in
+# /usr/share/steamos-manager/devices/*.toml ([[device]] blocks matched on
+# dmi.sys_vendor / dmi.board_name / dmi.product_name). On anything else (a VM,
+# a normal laptop) enabling steamos-manager.service just gives a failed unit
+# at every boot. So enable it only on a listed device.
+# Test overrides: LIBERALIS_WELCOME_STEAMOS_DEVICES_DIR, LIBERALIS_WELCOME_SYS_VENDOR,
+# LIBERALIS_WELCOME_BOARD_NAME, LIBERALIS_WELCOME_PRODUCT_NAME.
+STEAMOS_DEVICES_DIR_DEFAULT=/usr/share/steamos-manager/devices
+
+steamos_manager_supported() {
+    local dir=${LIBERALIS_WELCOME_STEAMOS_DEVICES_DIR:-$STEAMOS_DEVICES_DIR_DEFAULT}
+    [ -d "$dir" ] || return 2
+    command -v python3 >/dev/null 2>&1 || return 2
+    python3 - "$dir" <<'PY'
+import glob, os, sys
+try:
+    import tomllib
+except ImportError:
+    sys.exit(2)
+
+def dmi(key, env):
+    val = os.environ.get(env)
+    if val is not None:
+        return val.strip()
+    try:
+        with open(f"/sys/class/dmi/id/{key}", encoding="utf-8", errors="replace") as fh:
+            return fh.read().strip()
+    except OSError:
+        return ""
+
+have = {
+    "sys_vendor": dmi("sys_vendor", "LIBERALIS_WELCOME_SYS_VENDOR"),
+    "board_name": dmi("board_name", "LIBERALIS_WELCOME_BOARD_NAME"),
+    "product_name": dmi("product_name", "LIBERALIS_WELCOME_PRODUCT_NAME"),
+}
+for path in sorted(glob.glob(os.path.join(sys.argv[1], "*.toml"))):
+    try:
+        with open(path, "rb") as fh:
+            data = tomllib.load(fh)
+    except (OSError, tomllib.TOMLDecodeError):
+        continue
+    for dev in data.get("device", []):
+        want = dev.get("dmi") or {}
+        if want and all(have.get(k) == v for k, v in want.items()):
+            print(dev.get("friendly_name") or os.path.basename(path))
+            sys.exit(0)
+sys.exit(1)
+PY
+}
+
+enable_steamos_manager_if_supported() {
+    local name rc=0
+    name=$(steamos_manager_supported) || rc=$?
+    if [ "$rc" -eq 0 ]; then
+        say "STATUS steamos-manager supports this device ($name)"
+        enable_services steamos-manager.service
+        return $?
+    fi
+    if [ "$rc" -eq 2 ] && [ "$DRY_RUN" -eq 1 ]; then
+        say "STATUS Would enable steamos-manager.service only if this device is listed in $STEAMOS_DEVICES_DIR_DEFAULT"
+        return 0
+    fi
+    say "STATUS This device is not in steamos-manager's supported list; leaving steamos-manager.service disabled (the applet can still start it on demand over D-Bus)"
+    if [ "$DRY_RUN" -eq 0 ] && command -v systemctl >/dev/null 2>&1 \
+        && systemctl is-enabled steamos-manager.service >/dev/null 2>&1; then
+        say "STATUS Disabling steamos-manager.service that an earlier run enabled"
+        systemctl disable --now steamos-manager.service || true
+        systemctl reset-failed steamos-manager.service 2>/dev/null || true
+    fi
+    say "RESULT_OK service:steamos-manager.service (not enabled: unsupported device)"
+    return 0
+}
+
+# ---- Steam (RPM Fusion nonfree) ----------------------------------------------
+# RPM Fusion nonfree F45: steam 1.0.0.87-4.fc45 (checked 2026-11-14). Installed
+# WITH weak deps so its Recommends (gamemode, gamescope, mangohud, all Fedora)
+# come along. Steam pulls 32-bit Mesa; if the AMD freeworld swap was done, the
+# matching i686 freeworld packages are applied (Howto/Multimedia), and if an
+# NVIDIA driver is installed its i686 libs are added (Howto/NVIDIA "Steam").
+install_steam() {
+    local rc=0
+    say "STATUS Installing Steam from RPM Fusion nonfree"
+    if [ "$DRY_RUN" -eq 1 ]; then
+        say "STATUS Would: dnf install --from-repo=rpmfusion-nonfree,rpmfusion-nonfree-updates steam (with weak deps: gamemode, gamescope, mangohud)"
+        if has_nvidia_gpu; then
+            say "STATUS Would add the NVIDIA 32-bit libs for the installed branch (xorg-x11-drv-nvidia[-580xx]-libs.i686)"
+        fi
+        if has_amd_gpu; then
+            say "STATUS Would apply the i686 Mesa freeworld steps if the x86_64 freeworld drivers are installed"
+        fi
+        say "RESULT_OK package:steam (dry-run)"
+        return 0
+    fi
+    # Terra also ships steam (higher release). The image's dnf5 override
+    # /usr/share/dnf5/repos.override.d/80-liberalis-terra.repo excludes it
+    # from [terra]; --from-repo makes this install RPM Fusion-only even if
+    # that override has been masked.
+    if dnf_install_group --from-repo=rpmfusion-nonfree,rpmfusion-nonfree-updates steam; then
+        say "RESULT_OK package:steam"
+    else
+        say "RESULT_FAIL package:steam"
+        return 1
+    fi
+    if pkg_installed xorg-x11-drv-nvidia-580xx; then
+        install_packages xorg-x11-drv-nvidia-580xx-libs.i686 || rc=1
+    elif pkg_installed xorg-x11-drv-nvidia; then
+        local nvver
+        nvver=$(rpm -q --qf '%{EPOCH}:%{VERSION}-%{RELEASE}' xorg-x11-drv-nvidia 2>/dev/null || true)
+        if [ -n "$nvver" ]; then
+            install_packages "xorg-x11-drv-nvidia-libs-${nvver}.i686" || install_packages xorg-x11-drv-nvidia-libs.i686 || rc=1
+        else
+            install_packages xorg-x11-drv-nvidia-libs.i686 || rc=1
+        fi
+    fi
+    if pkg_installed mesa-vulkan-drivers-freeworld.x86_64 && pkg_installed mesa-vulkan-drivers.i686; then
+        say "STATUS Applying the howto's 32-bit Mesa freeworld steps for Steam"
+        install_packages mesa-va-drivers-freeworld.i686 || rc=1
+        dnf_swap mesa-vulkan-drivers.i686 mesa-vulkan-drivers-freeworld.i686 || rc=1
+    fi
+    return $rc
+}
+
+# Official Multimedia howto (edited 2026-08-26; Wayback 2026-08-31):
+#   sudo dnf swap ffmpeg-free ffmpeg --allowerasing
+#   sudo dnf install @multimedia --setopt="install_weak_deps=False" --exclude=PackageKit-gstreamer-plugin
+#   Intel (recent): sudo dnf install intel-media-driver
+#   AMD (mesa, Fedora 37+): sudo dnf install mesa-va-drivers-freeworld
+#                          sudo dnf swap mesa-vulkan-drivers{,-freeworld}
+# The older mesa-va-drivers / mesa-vdpau-drivers swap is no longer on the page.
+install_multimedia() {
+    local rc=0
+    say "STATUS Following RPM Fusion Howto/Multimedia"
+
+    if pkg_installed ffmpeg && ! pkg_installed ffmpeg-free; then
+        say "STATUS ffmpeg is already installed (ffmpeg-free not present); skipping swap"
+        say "RESULT_OK package:ffmpeg"
+    else
+        if dnf_swap ffmpeg-free ffmpeg --allowerasing; then
+            say "RESULT_OK swap:ffmpeg"
+        else
+            say "RESULT_FAIL swap:ffmpeg"
+            rc=1
+        fi
+    fi
+
+    if dnf_install_group --setopt=install_weak_deps=False \
+        --exclude=PackageKit-gstreamer-plugin @multimedia; then
+        say "RESULT_OK group:multimedia"
+    else
+        say "RESULT_FAIL group:multimedia"
+        rc=1
+    fi
+
+    # Cisco's openh264 (fedora-cisco-openh264 repo, enabled by fedora-repos 45)
+    # replaces the noopenh264 stub (openh264 2.6.0-3 obsoletes noopenh264) and
+    # adds the Firefox WebRTC H.264 plugin.
+    if dnf_install_group --enablerepo=fedora-cisco-openh264 --allowerasing \
+        openh264 gstreamer1-plugin-openh264 mozilla-openh264; then
+        say "RESULT_OK package:openh264"
+    else
+        say "RESULT_FAIL package:openh264"
+        rc=1
+    fi
+
+    if has_amd_gpu; then
+        say "STATUS AMD display GPU detected; installing mesa freeworld drivers"
+        if install_packages mesa-va-drivers-freeworld; then
+            say "RESULT_OK package:mesa-va-drivers-freeworld"
+        else
+            say "RESULT_FAIL package:mesa-va-drivers-freeworld"
+            rc=1
+        fi
+        if dnf_swap mesa-vulkan-drivers mesa-vulkan-drivers-freeworld; then
+            say "RESULT_OK swap:mesa-vulkan-drivers-freeworld"
+        else
+            say "RESULT_FAIL swap:mesa-vulkan-drivers-freeworld"
+            rc=1
+        fi
+        if pkg_installed mesa-vulkan-drivers.i686 || pkg_installed mesa-va-drivers.i686; then
+            say "STATUS i686 Mesa is installed; applying the howto's 32-bit freeworld steps"
+            install_packages mesa-va-drivers-freeworld.i686 || rc=1
+            dnf_swap mesa-vulkan-drivers.i686 mesa-vulkan-drivers-freeworld.i686 || rc=1
+        fi
+    elif has_intel_gpu; then
+        say "STATUS Intel display GPU detected; installing intel-media-driver (recent Intel, rpmfusion-nonfree)"
+        if install_packages intel-media-driver; then
+            say "RESULT_OK package:intel-media-driver"
+        else
+            say "RESULT_FAIL package:intel-media-driver"
+            rc=1
+        fi
+        say "STATUS Note: pre-Broadwell Intel GPUs may need libva-intel-driver instead (not auto-selected)"
+    else
+        say "STATUS No AMD or Intel display GPU detected; skipping hardware-decode driver swap"
+        say "STATUS NVIDIA hardware decode is handled by the NVIDIA driver option (libva-nvidia-driver)"
+    fi
+    return $rc
+}
+
+# Feed a password to `mokutil --import` via a pty. getpass() reads /dev/tty,
+# so a plain pipe does not work. The password arrives on this script's stdin
+# and is never written to the log, argv, or the environment.
+mok_import_with_password() {
+    local cert=$1
+    python3 - "$cert" <<'PY'
+import os, sys, pty, select, time
+
+cert = sys.argv[1]
+password = sys.stdin.readline()
+if password.endswith("\n"):
+    password = password[:-1]
+if not password:
+    sys.stderr.write("ERROR empty MOK password\n")
+    sys.exit(1)
+
+pid, fd = pty.fork()
+if pid == 0:
+    os.execvp("mokutil", ["mokutil", "--import", cert])
+    os._exit(127)
+
+sent = 0
+deadline = time.time() + 45
+buf = b""
+status = 1
+try:
+    while time.time() < deadline:
+        r, _, _ = select.select([fd], [], [], 1.0)
+        if not r:
+            if sent >= 2:
+                break
+            continue
+        try:
+            chunk = os.read(fd, 1024)
+        except OSError:
+            break
+        if not chunk:
+            break
+        buf += chunk
+        low = buf.lower()
+        if sent < 2 and (b"password" in low or b"input password" in low or b"pass" in low):
+            os.write(fd, password.encode() + b"\n")
+            sent += 1
+            buf = b""
+    _pid, status = os.waitpid(pid, 0)
+    rc = os.WEXITSTATUS(status) if os.WIFEXITED(status) else 1
+except Exception as exc:
+    sys.stderr.write("ERROR mokutil helper failed\n")
+    rc = 1
+finally:
+    password = "\0" * 64
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+sys.exit(rc)
+PY
+}
+
+enroll_akmods_mok() {
+    # Official flow (RPM Fusion Howto/Secure Boot, as linked from Howto/NVIDIA):
+    #   sudo dnf install kmodtool akmods mokutil openssl
+    #   sudo kmodgenca -a
+    #   sudo mokutil --import /etc/pki/akmods/certs/public_key.der
+    # then reboot and Enroll MOK. Must be done before the nvidia kmod is used.
+    if [ "$MOK_DONE" -eq 1 ]; then
+        return 0
+    fi
+    if [ "$DRY_RUN" -eq 1 ]; then
+        MOK_DONE=1
+        say "STATUS Would install kmodtool akmods mokutil openssl"
+        say "STATUS Would run kmodgenca -a if no akmods key exists"
+        say "STATUS Would run mokutil --import $MOK_CERT (password via stdin, not logged)"
+        return 0
+    fi
+    install_packages kmodtool akmods mokutil openssl || return 1
+    if [ ! -s "$MOK_CERT" ]; then
+        say "STATUS Generating an akmods signing key (kmodgenca -a)"
+        kmodgenca -a || return 1
+    else
+        say "STATUS akmods signing key already exists at $MOK_CERT"
+    fi
+    if command -v mokutil >/dev/null 2>&1 && mokutil --test-key "$MOK_CERT" 2>/dev/null | grep -qi 'already enrolled'; then
+        say "STATUS akmods key is already enrolled in MOK"
+        MOK_DONE=1
+        return 0
+    fi
+    say "STATUS NEED_MOK_PASSWORD"
+    say "READY_FOR_MOK_PASSWORD"
+    local mok_pass=""
+    if ! IFS= read -r -s mok_pass; then
+        say "ERROR Failed to read the MOK password from stdin"
+        return 1
+    fi
+    if [ -z "$mok_pass" ]; then
+        say "ERROR Empty MOK password"
+        return 1
+    fi
+    say "STATUS Importing the akmods key with mokutil (password not logged)"
+    if printf '%s\n' "$mok_pass" | mok_import_with_password "$MOK_CERT"; then
+        mok_pass="$(head -c 64 /dev/zero | tr '\0' 'x')"
+        MOK_DONE=1
+        say "RESULT_OK mok-import"
+        say "STATUS Reboot and choose Enroll MOK, then Continue, Yes, and enter the same one-time password."
+        return 0
+    fi
+    mok_pass="$(head -c 64 /dev/zero | tr '\0' 'x')"
+    say "RESULT_FAIL mok-import"
+    return 1
+}
+
+wait_for_nvidia_kmod() {
+    # Official Howto/NVIDIA: after the RPM transaction, wait until the kmod
+    # has been built (up to 5 minutes). Then:
+    #   modinfo -F version nvidia
+    # should print a version such as 620.70.06, not "Module nvidia not found".
+    if [ "$DRY_RUN" -eq 1 ]; then
+        say "STATUS Would run akmods --force and wait until 'modinfo -F version nvidia' prints a version"
+        say "STATUS Do not reboot until that command succeeds"
+        return 0
+    fi
+    if command -v akmods >/dev/null 2>&1; then
+        say "STATUS Building the NVIDIA kernel module (akmods --force). This can take several minutes."
+        akmods --force || say "STATUS Warning: akmods --force returned an error; still checking for the module"
+    else
+        say "STATUS Warning: akmods is not in PATH; waiting for a background build"
+    fi
+    local i ver
+    for i in $(seq 1 60); do
+        ver=$(modinfo -F version nvidia 2>/dev/null || true)
+        if [ -n "$ver" ] && ! printf '%s' "$ver" | grep -qi 'error'; then
+            say "STATUS NVIDIA module version: $ver"
+            say "RESULT_OK nvidia-kmod:$ver"
+            return 0
+        fi
+        say "STATUS Waiting for the NVIDIA module to finish building (${i}/60)..."
+        sleep 5
+    done
+    say "RESULT_FAIL nvidia-kmod"
+    say "STATUS The module was not ready after five minutes. Do not reboot yet; check 'akmods --force' and 'modinfo -F version nvidia'."
+    return 1
+}
+
+# xorg-x11-drv-nvidia-power is only a Recommends of xorg-x11-drv-nvidia, and
+# this helper installs with install_weak_deps=False, so it is listed
+# explicitly. It ships nvidia-{suspend,resume,hibernate,suspend-then-hibernate}
+# .service and nvidia-powerd.service plus 70-nvidia.preset, which enables them
+# on first install. nvidia-powerd (Dynamic Boost) is notebook-only; on a
+# machine with no battery it would just fail, so it is disabled there.
+# Kernel args (nouveau blacklist) come from xorg-x11-drv-nvidia's %posttrans;
+# nvidia-drm modeset/fbdev are on by default in these branches.
+nvidia_power_services() {
+    local has_bat=0 b
+    for b in /sys/class/power_supply/BAT*; do
+        [ -e "$b" ] && has_bat=1
+    done
+    if [ -n "${LIBERALIS_WELCOME_HAS_BATTERY:-}" ]; then
+        case "$LIBERALIS_WELCOME_HAS_BATTERY" in 1|yes|true) has_bat=1 ;; *) has_bat=0 ;; esac
+    fi
+    if [ "$DRY_RUN" -eq 1 ]; then
+        say "STATUS Would make sure nvidia-suspend/resume/hibernate services are enabled (RPM Fusion preset)"
+        if [ "$has_bat" -eq 1 ]; then
+            say "STATUS Would keep nvidia-powerd.service (Dynamic Boost) enabled: battery found"
+        else
+            say "STATUS Would disable nvidia-powerd.service: no battery (Dynamic Boost is notebook-only)"
+        fi
+        return 0
+    fi
+    command -v systemctl >/dev/null 2>&1 || return 0
+    local u
+    for u in nvidia-suspend.service nvidia-resume.service nvidia-hibernate.service nvidia-suspend-then-hibernate.service; do
+        if systemctl cat "$u" >/dev/null 2>&1; then
+            if systemctl enable "$u" >/dev/null 2>&1; then
+                say "RESULT_OK service:$u"
+            else
+                say "RESULT_FAIL service:$u"
+            fi
+        fi
+    done
+    if systemctl cat nvidia-powerd.service >/dev/null 2>&1; then
+        if [ "$has_bat" -eq 1 ]; then
+            systemctl enable nvidia-powerd.service >/dev/null 2>&1 && say "RESULT_OK service:nvidia-powerd.service" || true
+        else
+            systemctl disable nvidia-powerd.service >/dev/null 2>&1 || true
+            say "STATUS nvidia-powerd.service disabled (no battery; Dynamic Boost is for laptops)"
+        fi
+    fi
+}
+
+install_nvidia() {
+    local rc=0
+    say "STATUS Following RPM Fusion Howto/NVIDIA"
+    local sb
+    sb=$(sb_state)
+    say "STATUS Secure Boot: $sb"
+    if [ "$sb" = "enabled" ]; then
+        say "STATUS Secure Boot is enabled; enrolling the local akmods key first (required before the kmod can load)"
+        if ! enroll_akmods_mok; then
+            say "RESULT_FAIL nvidia-secureboot"
+            return 1
+        fi
+    fi
+
+    # The official page leads with `dnf update -y` and a reboot onto the
+    # latest kernel. We do not run a full upgrade here; we just make sure
+    # kernel-devel for the running kernel is present so akmods can build.
+    if [ "$DRY_RUN" -eq 0 ]; then
+        local kver
+        kver=$(uname -r)
+        if ! pkg_installed "kernel-devel-${kver}"; then
+            say "STATUS Installing kernel-devel for the running kernel ($kver)"
+            install_packages "kernel-devel-${kver}" || install_packages kernel-devel || rc=1
+        fi
+    fi
+
+    # Official current-GPU commands:
+    # RPM Fusion F45 metadata, checked 2026-11-14:
+    #   updates:      akmod-nvidia 3:620.70.06-1.fc45
+    #   release:      akmod-nvidia 3:615.78.08-1.fc45
+    #   release:      akmod-nvidia-580xx 3:580.196.07-1.fc45
+    local mark_pkg=akmod-nvidia
+    local pkgs=()
+    local lock=0
+    case "${NVIDIA_BRANCH:-current}" in
+        615)
+            say "STATUS NVIDIA branch=615.78.08 (previous, version-locked)"
+            # Exact NEVRs from rpmfusion-nonfree F45 release, 2026-11-14.
+            pkgs=(
+                akmod-nvidia-3:615.78.08-1.fc45
+                xorg-x11-drv-nvidia-3:615.78.08-1.fc45
+                xorg-x11-drv-nvidia-cuda-3:615.78.08-1.fc45
+                xorg-x11-drv-nvidia-power-3:615.78.08-1.fc45
+                libva-nvidia-driver
+            )
+            lock=1
+            ;;
+        580xx)
+            say "STATUS NVIDIA branch=580.196.07 (legacy, older GPUs)"
+            pkgs=(akmod-nvidia-580xx xorg-x11-drv-nvidia-580xx-cuda xorg-x11-drv-nvidia-580xx-power libva-nvidia-driver)
+            mark_pkg=akmod-nvidia-580xx
+            ;;
+        current|*)
+            say "STATUS NVIDIA branch=current (akmod-nvidia; RPM Fusion updates has 620.70.06)"
+            pkgs=(akmod-nvidia xorg-x11-drv-nvidia-cuda xorg-x11-drv-nvidia-power libva-nvidia-driver)
+            ;;
+    esac
+
+    if install_packages "${pkgs[@]}"; then
+        local pkg
+        for pkg in "${pkgs[@]}"; do
+            say "RESULT_OK package:$pkg"
+        done
+    else
+        say "RESULT_FAIL package:${pkgs[0]}"
+        rc=1
+    fi
+
+    if [ "$DRY_RUN" -eq 1 ]; then
+        say "STATUS Would run: dnf mark user $mark_pkg  (prevents dnf autoremove; Howto/NVIDIA)"
+        if [ "$lock" -eq 1 ]; then
+            say "STATUS Would install a dnf5 versionlock plugin if needed, then: dnf versionlock add akmod-nvidia xorg-x11-drv-nvidia xorg-x11-drv-nvidia-cuda xorg-x11-drv-nvidia-libs xorg-x11-drv-nvidia-cuda-libs xorg-x11-drv-nvidia-power xorg-x11-drv-nvidia-kmodsrc nvidia-settings nvidia-modprobe nvidia-persistenced nvidia-xconfig"
+        fi
+    else
+        local dnf
+        if dnf=$(dnf_cmd); then
+            say "STATUS Marking $mark_pkg as a user-installed package"
+            "$dnf" mark user "$mark_pkg" || true
+            if [ "$lock" -eq 1 ]; then
+                say "STATUS Version-locking the 615.78.08 packages so updates do not move them to 620"
+                "$dnf" install -y dnf5-plugin-versionlock 2>/dev/null || true
+                if ! "$dnf" versionlock add akmod-nvidia xorg-x11-drv-nvidia xorg-x11-drv-nvidia-cuda xorg-x11-drv-nvidia-libs xorg-x11-drv-nvidia-cuda-libs xorg-x11-drv-nvidia-power xorg-x11-drv-nvidia-kmodsrc nvidia-settings nvidia-modprobe nvidia-persistenced nvidia-xconfig; then
+                    say "STATUS WARNING could not versionlock 615 packages; later updates may move you to 620.70.06"
+                fi
+            fi
+        fi
+    fi
+
+    nvidia_power_services
+
+    if [ "$rc" -eq 0 ]; then
+        wait_for_nvidia_kmod || rc=1
+    fi
+    say "STATUS Do not reboot until the NVIDIA module is built. After reboot, if you enrolled a MOK key, complete Enroll MOK at the blue screen."
+    return $rc
+}
+
+# ---- CPU undervolt (opt-in, AMD Strix Point only) ----------------------------
+# ryzenadj talks to the SMU through the ryzen_smu kernel module. Its other
+# path, /dev/mem, is blocked on Fedora kernels (STRICT_DEVMEM, and kernel
+# lockdown when Secure Boot is on), so ryzen_smu is required. It is an
+# out-of-tree akmod: under Secure Boot it is signed with the local akmods key,
+# which must be enrolled in MOK (same flow as the NVIDIA driver) before it
+# loads. The offset itself is applied by liberalis-undervolt.service on every
+# boot and by a systemd-sleep hook after resume; see /usr/bin/liberalis-undervolt.
+# The supported-CPU decision lives in one place: liberalis-undervolt detect
+# (generation table /usr/share/liberalis-welcome/undervolt-generations.tsv).
+# Prints "key<TAB>name<TAB>tested-label<TAB>readback" and returns 0 if
+# supported. LIBERALIS_WELCOME_CPU / _HAS_BATTERY are test overrides.
+undervolt_generation() {
+    [ -x "$UNDERVOLT_CLI" ] || { printf 'unsupported\tliberalis-undervolt is missing\n'; return 1; }
+    LIBERALIS_UNDERVOLT_CPU=${LIBERALIS_WELCOME_CPU:-${LIBERALIS_UNDERVOLT_CPU:-}} \
+    LIBERALIS_UNDERVOLT_HAS_BATTERY=${LIBERALIS_WELCOME_HAS_BATTERY:-${LIBERALIS_UNDERVOLT_HAS_BATTERY:-}} \
+        "$UNDERVOLT_CLI" detect
+}
+
+write_copr_ryzenadj_repo() {
+    if [ "$DRY_RUN" -eq 1 ]; then
+        say "STATUS Would write $COPR_RYZENADJ_REPO (COPR shdwchn10/ryzenadj, includepkgs=ryzenadj, gpgcheck=1)"
+        return 0
+    fi
+    install -d -m 0755 /etc/yum.repos.d /etc/pki/rpm-gpg
+    install -m 0644 "$1" /etc/pki/rpm-gpg/RPM-GPG-KEY-copr-shdwchn10-ryzenadj
+    cat > "$COPR_RYZENADJ_REPO" <<'REPO'
+# Added by Liberalis Welcome (CPU undervolt). Only the ryzenadj package may
+# come from this COPR. Remove this file to stop receiving ryzenadj updates.
+[liberalis-copr-ryzenadj]
+name=COPR shdwchn10/ryzenadj (ryzenadj only) - LiberalisOS $releasever
+baseurl=https://download.copr.fedorainfracloud.org/results/shdwchn10/ryzenadj/fedora-$releasever-$basearch/
+type=rpm-md
+enabled=1
+gpgcheck=1
+repo_gpgcheck=0
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-copr-shdwchn10-ryzenadj
+skip_if_unavailable=True
+includepkgs=ryzenadj
+REPO
+    chmod 0644 "$COPR_RYZENADJ_REPO"
+}
+
+install_undervolt() {
+    local off=$1 rc=0
+    if [ "$off" = "reset" ]; then
+        say "STATUS Resetting the CPU undervolt to stock"
+        if [ "$DRY_RUN" -eq 1 ]; then
+            say "STATUS Would run: $UNDERVOLT_CLI reset"
+            say "RESULT_OK undervolt:reset (dry-run)"
+            return 0
+        fi
+        if [ -x "$UNDERVOLT_CLI" ] && "$UNDERVOLT_CLI" reset; then
+            say "RESULT_OK undervolt:reset"
+            return 0
+        fi
+        say "RESULT_FAIL undervolt:reset"
+        return 1
+    fi
+    local gen
+    if ! gen=$(undervolt_generation); then
+        say "ERROR CPU undervolt is not offered on this CPU: ${gen#*$'\t'}"
+        say "RESULT_FAIL undervolt:unsupported-cpu"
+        return 1
+    fi
+    say "STATUS CPU generation: $(printf '%s' "$gen" | cut -f2) ($(printf '%s' "$gen" | cut -f3))"
+    say "STATUS Setting up the CPU undervolt (Curve Optimizer $off counts)"
+    local sb
+    sb=$(sb_state)
+    if [ "$sb" = "enabled" ]; then
+        say "STATUS Secure Boot is enabled; ryzen_smu must be signed with the local akmods key (MOK)"
+        if ! enroll_akmods_mok; then
+            say "RESULT_FAIL undervolt-secureboot"
+            return 1
+        fi
+    fi
+    local key=${LIBERALIS_WELCOME_COPR_RYZENADJ_KEY:-$COPR_RYZENADJ_KEY_DEFAULT}
+    if ! import_key "$key" "$COPR_RYZENADJ_FPR" "COPR shdwchn10/ryzenadj"; then
+        say "RESULT_FAIL undervolt:copr-key"
+        return 1
+    fi
+    write_copr_ryzenadj_repo "$key" || { say "RESULT_FAIL undervolt:copr-repo"; return 1; }
+
+    if [ "$DRY_RUN" -eq 0 ]; then
+        local kver
+        kver=$(uname -r)
+        if ! pkg_installed "kernel-devel-${kver}"; then
+            install_packages "kernel-devel-${kver}" || install_packages kernel-devel || rc=1
+        fi
+    fi
+    # akmod-ryzen_smu + ryzen_smu from Terra (0.1.7^20260815git.d298366-2.fc45),
+    # ryzenadj from the COPR. akmod is named explicitly so dnf does not pick
+    # dkms-ryzen_smu for the ryzen_smu-kmod requirement.
+    if install_packages akmod-ryzen_smu ryzen_smu ryzenadj; then
+        say "RESULT_OK package:akmod-ryzen_smu"
+        say "RESULT_OK package:ryzenadj"
+    else
+        say "RESULT_FAIL package:ryzenadj"
+        return 1
+    fi
+    if [ "$DRY_RUN" -eq 1 ]; then
+        say "STATUS Would run: akmods --force --kmods ryzen_smu"
+        say "STATUS Would run: $UNDERVOLT_CLI set $off  (writes /etc/liberalis/undervolt.conf, enables liberalis-undervolt.service, applies now if ryzen_smu loads)"
+        say "RESULT_OK undervolt:$off (dry-run)"
+        return 0
+    fi
+    say "STATUS Building the ryzen_smu kernel module (akmods)"
+    akmods --force --kmods ryzen_smu || say "STATUS Warning: akmods returned an error; will retry at boot"
+    modprobe ryzen_smu 2>/dev/null || say "STATUS ryzen_smu did not load yet (expected until the MOK key is enrolled at the next reboot when Secure Boot is on). The undervolt is applied automatically after reboot."
+    if "$UNDERVOLT_CLI" set "$off"; then
+        say "RESULT_OK undervolt:$off"
+    else
+        say "RESULT_FAIL undervolt:$off"
+        rc=1
+    fi
+    return $rc
+}
+
+# ---- power profile manager ---------------------------------------------------
+# asusd (asusctl 6.5.0) and TuneD/tuned-ppd both write
+# /sys/firmware/acpi/platform_profile and the CPU energy_performance_preference,
+# both switch on AC/battery events, and both watch platform_profile and react
+# to the other's writes. Upstream asusctl says to run only one:
+#   https://github.com/OpenGamingCollective/asusctl/blob/6.5.0/MANUAL.md (Profiles)
+#   https://github.com/OpenGamingCollective/asusctl/issues/264 (mask, not disable:
+#   Plasma's PowerDevil D-Bus-activates the PPD service otherwise)
+# tuned-ppd's D-Bus activation file points at tuned-ppd.service, so masking
+# that unit is what stops PowerDevil from restarting it.
+# Nothing is uninstalled, so either direction works offline.
+POWER_STATE_FILE=/etc/liberalis/power-manager
+POWER_TUNED_UNITS="tuned.service tuned-ppd.service"
+POWER_MASK_UNITS="tuned.service tuned-ppd.service power-profiles-daemon.service"
+# V1.2 TuneD + asusd hybrid: with asusctl in charge, plain tuned.service runs
+# the Liberalis device-only profiles (no [cpu]/[acpi] section, so it never
+# writes platform_profile or EPP) and only the two PPD providers stay masked.
+POWER_HYBRID_MASK_UNITS="tuned-ppd.service power-profiles-daemon.service"
+POWER_SOURCE_TOOL=${LIBERALIS_WELCOME_POWER_SOURCE:-/usr/libexec/liberalis/liberalis-power-source}
+ASUSD_BUS=xyz.ljones.Asusd
+ASUSD_PATH=/xyz/ljones
+ASUSD_IFACE=xyz.ljones.Platform
+ASUSD_RON=/etc/asusd/asusd.ron
+
+asusctl_present() {
+    case "${LIBERALIS_WELCOME_ASUSCTL_INSTALLED:-}" in
+        1|true|yes) return 0 ;;
+        0|false|no) return 1 ;;
+    esac
+    pkg_installed asusctl
+}
+
+run_or_say() {
+    # run_or_say <description> <cmd...>; prints "Would" in dry-run.
+    local what=$1
+    shift
+    if [ "$DRY_RUN" -eq 1 ]; then
+        say "STATUS Would: $*"
+        return 0
+    fi
+    say "STATUS $what"
+    "$@"
+}
+
+# Toggle asusd's own profile switching (AC/battery) and EPP linking.
+# Fan curves and PPT are still applied by asusd whenever platform_profile
+# changes (asusd/src/ctrl_platform.rs, platform_profile watcher), so with
+# tuned-ppd in charge the custom fan curves keep following the profile.
+set_asusd_profile_mgmt() {
+    local value=$1 prop rc=0
+    if [ "$DRY_RUN" -eq 1 ]; then
+        for prop in ChangePlatformProfileOnAc ChangePlatformProfileOnBattery PlatformProfileLinkedEpp; do
+            say "STATUS Would: busctl set-property $ASUSD_BUS $ASUSD_PATH $ASUSD_IFACE $prop b $value"
+        done
+        say "STATUS (fallback if asusd is not running: edit $ASUSD_RON with asusd stopped)"
+        return 0
+    fi
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl start asusd.service >/dev/null 2>&1 || true
+    fi
+    if command -v busctl >/dev/null 2>&1 \
+        && busctl --system status "$ASUSD_BUS" >/dev/null 2>&1; then
+        say "STATUS Setting asusd profile management to $value over D-Bus"
+        for prop in ChangePlatformProfileOnAc ChangePlatformProfileOnBattery PlatformProfileLinkedEpp; do
+            if ! busctl --system set-property "$ASUSD_BUS" "$ASUSD_PATH" "$ASUSD_IFACE" "$prop" b "$value"; then
+                rc=1
+            fi
+        done
+        [ "$rc" -eq 0 ] && return 0
+        say "STATUS D-Bus property write failed; falling back to $ASUSD_RON"
+    fi
+    if [ ! -f "$ASUSD_RON" ]; then
+        say "ERROR asusd is not running and $ASUSD_RON does not exist"
+        return 1
+    fi
+    say "STATUS Editing $ASUSD_RON (asusd stopped while editing)"
+    systemctl stop asusd.service >/dev/null 2>&1 || true
+    sed -i -E \
+        -e "s/^([[:space:]]*change_platform_profile_on_ac:[[:space:]]*)(true|false)/\\1$value/" \
+        -e "s/^([[:space:]]*change_platform_profile_on_battery:[[:space:]]*)(true|false)/\\1$value/" \
+        -e "s/^([[:space:]]*platform_profile_linked_epp:[[:space:]]*)(true|false)/\\1$value/" \
+        "$ASUSD_RON" || rc=1
+    systemctl start asusd.service >/dev/null 2>&1 || true
+    return $rc
+}
+
+write_power_state() {
+    local who=$1
+    if [ "$DRY_RUN" -eq 1 ]; then
+        say "STATUS Would write '$who' to $POWER_STATE_FILE"
+        return 0
+    fi
+    install -d -m 0755 "$(dirname "$POWER_STATE_FILE")"
+    printf '%s\n' "$who" >"$POWER_STATE_FILE"
+}
+
+current_power_manager() {
+    if [ -r "$POWER_STATE_FILE" ]; then
+        head -n 1 "$POWER_STATE_FILE"
+        return
+    fi
+    if command -v systemctl >/dev/null 2>&1 \
+        && [ "$(systemctl is-enabled tuned-ppd.service 2>/dev/null || true)" = "masked" ]; then
+        printf '%s' asusctl
+        return
+    fi
+    printf '%s' tuned-ppd
+}
+
+# Write TuneD's active profile without starting anything (TuneD reads
+# /etc/tuned/active_profile at start). profile_mode=manual stops TuneD from
+# picking its own recommended profile (which would set [cpu]/[acpi]).
+write_tuned_profile() {
+    local prof=$1
+    if [ "$DRY_RUN" -eq 1 ]; then
+        say "STATUS Would write '$prof' to /etc/tuned/active_profile (profile_mode=manual)"
+        return 0
+    fi
+    install -d -m 0755 /etc/tuned
+    printf '%s\n' "$prof" >/etc/tuned/active_profile
+    printf 'manual\n' >/etc/tuned/profile_mode
+}
+
+set_power_manager_asusctl() {
+    local unit rc=0
+    say "STATUS Power profiles: handing control to asusd (asusctl), TuneD for device power saving"
+    if [ "$DRY_RUN" -eq 0 ] && ! asusctl_present; then
+        say "ERROR asusctl is not installed; leaving tuned-ppd in charge"
+        say "RESULT_FAIL power:asusctl"
+        return 1
+    fi
+    # Stop first, then mask. Masking (not just disabling) is what stops
+    # PowerDevil's D-Bus activation from starting tuned-ppd again.
+    # shellcheck disable=SC2086
+    run_or_say "Stopping and disabling tuned-ppd.service" \
+        systemctl disable --now tuned-ppd.service || true
+    for unit in $POWER_HYBRID_MASK_UNITS; do
+        if ! run_or_say "Masking $unit" systemctl mask "$unit"; then
+            say "RESULT_FAIL mask:$unit"
+            rc=1
+        fi
+    done
+    # V1.2 hybrid: plain TuneD with the Liberalis device-only profiles. If
+    # tuned is not installed (older image), asusd alone still works.
+    if [ "$DRY_RUN" -eq 1 ] || pkg_installed tuned; then
+        run_or_say "Unmasking tuned.service" systemctl unmask tuned.service || true
+        write_tuned_profile liberalis-ac
+        if ! run_or_say "Enabling tuned.service (Liberalis device profiles)" systemctl enable --now tuned.service; then
+            say "RESULT_FAIL service:tuned.service"
+            rc=1
+        fi
+    else
+        say "STATUS tuned is not installed: asusd alone manages power (no device power saving)"
+    fi
+    if ! run_or_say "Enabling asusd.service" systemctl enable --now asusd.service; then
+        rc=1
+    fi
+    if ! set_asusd_profile_mgmt true; then
+        rc=1
+    fi
+    # Restart so asusd applies the AC/battery profile for the current source.
+    run_or_say "Restarting asusd.service" systemctl try-restart asusd.service || true
+    if [ "$rc" -eq 0 ]; then
+        write_power_state asusctl
+        # Pick liberalis-battery / liberalis-ac for the current power source.
+        if [ -x "$POWER_SOURCE_TOOL" ] || [ "$DRY_RUN" -eq 1 ]; then
+            run_or_say "Applying the battery/AC settings" systemctl enable liberalis-power-source.service || true
+            # Battery TDP limit in asusd.ron, once (asusd may write the file only now).
+            run_or_say "Battery TDP limit at next boot" systemctl enable liberalis-asusd-tdp.service || true
+            run_or_say "Checking the power source" systemctl start --no-block liberalis-power-source.service || true
+        fi
+        say "RESULT_OK power:asusctl"
+    else
+        say "RESULT_FAIL power:asusctl"
+    fi
+    return $rc
+}
+
+set_power_manager_tuned_ppd() {
+    local rc=0
+    say "STATUS Power profiles: handing control to TuneD + tuned-ppd"
+    # tuned-ppd is in Fedora 45 (Provides/Conflicts ppd-service). If an older
+    # image shipped power-profiles-daemon instead, swap it back.
+    if [ "$DRY_RUN" -eq 1 ]; then
+        say "STATUS Would: dnf swap power-profiles-daemon tuned-ppd (only if power-profiles-daemon is installed)"
+        say "STATUS Would: dnf install tuned tuned-ppd (only if missing)"
+    elif pkg_installed power-profiles-daemon; then
+        systemctl unmask power-profiles-daemon.service >/dev/null 2>&1 || true
+        dnf_swap power-profiles-daemon tuned-ppd || rc=1
+    elif ! pkg_installed tuned-ppd || ! pkg_installed tuned; then
+        install_packages tuned tuned-ppd || rc=1
+    fi
+    # shellcheck disable=SC2086
+    run_or_say "Unmasking $POWER_MASK_UNITS" systemctl unmask $POWER_MASK_UNITS || rc=1
+    # shellcheck disable=SC2086
+    if ! run_or_say "Enabling $POWER_TUNED_UNITS" systemctl enable --now $POWER_TUNED_UNITS; then
+        say "RESULT_FAIL service:tuned-ppd.service"
+        rc=1
+    fi
+    if asusctl_present || { [ "$DRY_RUN" -eq 1 ] && [ "${WANT_ASUSCTL_PKG:-0}" -eq 1 ]; }; then
+        if ! set_asusd_profile_mgmt false; then
+            rc=1
+        fi
+    else
+        say "STATUS asusctl is not installed; nothing to change in asusd"
+    fi
+    if [ "$rc" -eq 0 ]; then
+        write_power_state tuned-ppd
+        # liberalis-power-source sees tuned-ppd now and only undoes its
+        # battery boost cap; tuned-ppd picks the TuneD profile itself.
+        if [ -x "$POWER_SOURCE_TOOL" ]; then
+            run_or_say "Handing the battery/AC switch to tuned-ppd" systemctl start --no-block liberalis-power-source.service || true
+        fi
+        say "RESULT_OK power:tuned-ppd"
+    else
+        say "RESULT_FAIL power:tuned-ppd"
+    fi
+    return $rc
+}
+
+# ---- V1.2: Bluetooth at boot ------------------------------------------------
+# One switch in Liberalis Welcome ("Turn on Bluetooth at boot", default off).
+# liberalis-bluetooth-boot sets BlueZ's [Policy] AutoEnable in
+# /etc/bluetooth/main.conf and KDE bluedevil's system default launchState in
+# /etc/xdg/bluedevilglobalrc; the app then writes the same launchState for the
+# user. Nothing is installed, so it works offline.
+BT_TOOL=${LIBERALIS_WELCOME_BT_TOOL:-/usr/libexec/liberalis/liberalis-bluetooth-boot}
+
+set_bluetooth_boot() {
+    local want=$1
+    say "STATUS Bluetooth at boot: turning it $want"
+    if [ "$DRY_RUN" -eq 1 ]; then
+        say "STATUS Would run: $BT_TOOL $want (main.conf AutoEnable=$([ "$want" = on ] && echo true || echo false), bluedevil launchState=$([ "$want" = on ] && echo enable || echo disable))"
+        say "RESULT_OK bluetooth-boot:$want"
+        return 0
+    fi
+    if [ ! -x "$BT_TOOL" ]; then
+        say "ERROR $BT_TOOL is missing (run the V1.2 upgrade)"
+        say "RESULT_FAIL bluetooth-boot:$want"
+        return 1
+    fi
+    if "$BT_TOOL" "$want"; then
+        say "RESULT_OK bluetooth-boot:$want"
+        return 0
+    fi
+    say "RESULT_FAIL bluetooth-boot:$want"
+    return 1
+}
+
+# ---- V1.2.1: dGPU battery cutoff ---------------------------------------------
+# Opt-in, default off. liberalis-dgpu-cutoff powers the NVIDIA GPU off with
+# the ASUS dgpu_disable switch on battery when it is idle, and brings it back
+# (dgpu_disable=0 + PCI rescan) on AC, at boot on AC, before sleep on AC and
+# at shutdown. Enabling also turns off Cardwire's own switch mode on battery.
+DGPU_TOOL=${LIBERALIS_WELCOME_DGPU_TOOL:-/usr/libexec/liberalis/liberalis-dgpu-cutoff}
+
+set_dgpu_cutoff() {
+    local want=$1 verb
+    verb=$([ "$want" = on ] && echo enable || echo disable)
+    say "STATUS dGPU battery cutoff: turning it $want"
+    if [ "$DRY_RUN" -eq 1 ]; then
+        say "STATUS Would run: $DGPU_TOOL $verb"
+        [ "$want" = on ] && say "STATUS (on battery: dgpu_disable=1 when the NVIDIA GPU is idle; on AC: dgpu_disable=0 + PCI rescan; Cardwire's switch mode on battery turned off)"
+        say "RESULT_OK dgpu-cutoff:$want"
+        return 0
+    fi
+    if [ ! -x "$DGPU_TOOL" ]; then
+        say "ERROR $DGPU_TOOL is missing (run the V1.2.1 upgrade)"
+        say "RESULT_FAIL dgpu-cutoff:$want"
+        return 1
+    fi
+    if "$DGPU_TOOL" "$verb"; then
+        say "RESULT_OK dgpu-cutoff:$want"
+        return 0
+    fi
+    say "RESULT_FAIL dgpu-cutoff:$want"
+    return 1
+}
+
+current_dgpu_cutoff() {
+    if [ -x "$DGPU_TOOL" ]; then
+        "$DGPU_TOOL" status 2>/dev/null | sed -n 's/^cutoff=//p' | head -n 1
+    else
+        printf 'off'
+    fi
+}
+
+current_bluetooth_boot() {
+    if [ -x "$BT_TOOL" ]; then
+        "$BT_TOOL" status 2>/dev/null || printf 'on'
+    else
+        printf 'on'
+    fi
+}
+
+# ---- V1.1: install log -------------------------------------------------------
+# Every privileged run (install, upgrade, wake-dgpu, ...) is copied to
+# /var/log/liberalis-welcome/<action>-<timestamp>.log (dir 0755, file 0644) so
+# a failed install can be shared. The UI reads the "LOGFILE <path>" line.
+# MOK passwords are read from stdin and never printed, so they never reach it.
+LOG_DIR_DEFAULT=/var/log/liberalis-welcome
+LOG_KEEP=30
+LOGFILE=""
+TEE_PID=""
+# shellcheck disable=SC2329  # called from the EXIT trap
+finish_log() {
+    if [ -n "$TEE_PID" ]; then
+        exec 1>&- 2>&-
+        wait "$TEE_PID" 2>/dev/null || true
+    fi
+}
+start_log() {
+    local name=$1 dir=${LIBERALIS_WELCOME_LOG_DIR:-}
+    shift
+    if [ -z "$dir" ]; then
+        if [ "$DRY_RUN" -eq 1 ] || [ "$(id -u)" -ne 0 ]; then
+            return 0
+        fi
+        dir=$LOG_DIR_DEFAULT
+    fi
+    mkdir -p "$dir" 2>/dev/null || return 0
+    chmod 0755 "$dir" 2>/dev/null || true
+    LOGFILE="$dir/$name-$(date +%Y%m%d-%H%M%S)-$$.log"
+    if ! (umask 022; : > "$LOGFILE") 2>/dev/null; then
+        LOGFILE=""
+        return 0
+    fi
+    chmod 0644 "$LOGFILE" 2>/dev/null || true
+    # Keep the newest $LOG_KEEP logs.
+    # shellcheck disable=SC2012
+    ls -1t "$dir"/*.log 2>/dev/null | tail -n +$((LOG_KEEP + 1)) | while read -r old; do
+        rm -f -- "$old"
+    done
+    exec > >(tee -a "$LOGFILE") 2>&1
+    TEE_PID=$!
+    trap finish_log EXIT
+    say "LOGFILE $LOGFILE"
+    say "STATUS Liberalis Welcome helper (build ${HELPER_BUILD}), $(date '+%Y-%m-%d %H:%M:%S %Z'), action: $name $*"
+}
+
+# ---- V1.1: test hooks (dry-run only) ----------------------------------------
+# LIBERALIS_WELCOME_FAKE_FAIL_PKGS: packages whose (simulated) install fails.
+# LIBERALIS_WELCOME_FAKE_INSTALLED: packages that count as already installed.
+# Both are ignored outside --dry-run (and pkexec clears the environment).
+is_fake_fail() {
+    [ "$DRY_RUN" -eq 1 ] || return 1
+    # shellcheck disable=SC2086
+    is_in "$1" ${LIBERALIS_WELCOME_FAKE_FAIL_PKGS:-}
+}
+pkg_present() {
+    if [ "$DRY_RUN" -eq 1 ] && [ -n "${LIBERALIS_WELCOME_FAKE_INSTALLED+x}" ]; then
+        # shellcheck disable=SC2086
+        is_in "$1" ${LIBERALIS_WELCOME_FAKE_INSTALLED}
+        return
+    fi
+    pkg_installed "$1"
+}
+# "Did this package end up installed?" (dry-run: yes unless simulated failure)
+pkg_ok() {
+    if [ "$DRY_RUN" -eq 1 ]; then
+        if is_fake_fail "$1"; then return 1; fi
+        return 0
+    fi
+    pkg_installed "$1"
+}
+
+# ---- V1.1: Terra, one option per dnf transaction -----------------------------
+# V1 installed every Terra package in one transaction, so cardwire's conflict
+# with switcheroo-control sank asusctl and xonedo too. Now each option is its
+# own transaction and a failure only marks that option.
+install_cardwire() {
+    local rc=0
+    say "STATUS --- Cardwire (GPU switching) ---"
+    # cardwire 0.12.3-3.fc45 (Terra 45, checked 2026-11-15): Conflicts and
+    # Provides switcheroo-control, and its D-Bus policy owns
+    # net.hadess.SwitcherooControl, so apps that ask switcheroo for the dGPU
+    # keep working. "dnf swap" removes only switcheroo-control.
+    if pkg_present switcheroo-control || { [ "$DRY_RUN" -eq 1 ] && ! command -v rpm >/dev/null 2>&1 && [ -z "${LIBERALIS_WELCOME_FAKE_INSTALLED+x}" ]; }; then
+        say "STATUS cardwire replaces switcheroo-control (it provides the same D-Bus service); swapping"
+        dnf_swap switcheroo-control cardwire || rc=1
+    else
+        install_packages cardwire || rc=1
+    fi
+    report_packages cardwire
+    if pkg_ok cardwire; then
+        install_packages cardwire-gui || rc=1
+        report_packages cardwire-gui
+    else
+        say "RESULT_FAIL package:cardwire-gui (skipped: cardwire not installed)"
+    fi
+    if pkg_ok cardwire; then
+        enable_services cardwired.service || rc=1
+    else
+        say "STATUS cardwire did not install; switcheroo-control was left in place"
+        say "RESULT_FAIL service:cardwired.service (cardwire not installed)"
+        rc=1
+    fi
+    return $rc
+}
+
+terra_install_one() {
+    local id=$1 rc=0
+    case "$id" in
+        asusctl)
+            say "STATUS --- ASUS tools (asusctl) ---"
+            install_packages asusctl asusctl-rog-gui || rc=1
+            report_packages asusctl asusctl-rog-gui
+            if pkg_ok asusctl; then
+                # asusctl 6.5.0 README "Service management": both on Fedora.
+                enable_services asusd.service asus-shutdown.service || rc=1
+            else
+                say "RESULT_FAIL service:asusd.service (asusctl not installed)"
+                say "RESULT_FAIL service:asus-shutdown.service (asusctl not installed)"
+                rc=1
+            fi
+            ;;
+        cardwire)
+            install_cardwire || rc=1
+            ;;
+        scopebuddy)
+            say "STATUS --- ScopeBuddy ---"
+            install_packages ScopeBuddy || rc=1
+            report_packages ScopeBuddy
+            ;;
+        xonedo)
+            say "STATUS --- xonedo (Xbox wireless) ---"
+            install_packages xonedo || rc=1
+            report_packages xonedo
+            ;;
+        tdp-control)
+            say "STATUS --- TDP Control ---"
+            install_packages plasma-applet-tdp-control steamos-manager || rc=1
+            report_packages plasma-applet-tdp-control steamos-manager
+            if pkg_ok steamos-manager; then
+                enable_steamos_manager_if_supported || rc=1
+            fi
+            ;;
+        *)
+            return 0
+            ;;
+    esac
+    if [ "$rc" -ne 0 ]; then
+        say "STATUS Option '$id' had a problem; continuing with the others"
+    fi
+    return $rc
+}
+
+# ---- V1.1: keyboard RGB (Aura) ------------------------------------------------
+# Liberalis brand magenta. Syntax checked against asusctl 6.5.0 source
+# (asusctl/src/cli_opts.rs + aura_cli.rs): "aura effect static -c <hex>".
+AURA_HEX=bd0067
+set_aura_magenta() {
+    say "STATUS --- Keyboard lighting: Liberalis magenta #BD0067 ---"
+    if [ "$DRY_RUN" -eq 1 ]; then
+        say "STATUS Would run: asusctl aura effect static -c $AURA_HEX"
+        say "RESULT_OK aura:magenta (dry-run)"
+        return 0
+    fi
+    if ! command -v asusctl >/dev/null 2>&1; then
+        say "RESULT_FAIL aura:magenta (asusctl is not installed)"
+        return 1
+    fi
+    local i
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+        if asusctl info >/dev/null 2>&1; then
+            break
+        fi
+        sleep 1
+    done
+    if asusctl aura effect static -c "$AURA_HEX"; then
+        say "RESULT_OK aura:magenta"
+        return 0
+    fi
+    say "STATUS This keyboard may not support a static colour; try 'asusctl aura effect --help'"
+    say "RESULT_FAIL aura:magenta"
+    return 1
+}
+
+# ---- V1.1: LibreOffice (moved off the ISO) -----------------------------------
+install_libreoffice() {
+    say "STATUS --- LibreOffice ---"
+    local rc=0
+    # Same set the V1 ISO shipped: the @libreoffice comps group + Draw + Math.
+    dnf_install_group @libreoffice libreoffice-draw libreoffice-math || rc=1
+    report_packages libreoffice-writer libreoffice-calc libreoffice-impress libreoffice-draw libreoffice-math
+    return $rc
+}
+
+# ---- V1.1: browsers ------------------------------------------------------------
+# Sources (checked 2026-11-15; see docs/browsers.md):
+#   fedora  - Fedora's own repos (already enabled)
+#   vendor  - the browser maker's official RPM repo; signing key shipped in
+#             /usr/share/liberalis-welcome/browser-keys and checked by fingerprint
+#   flathub - Flathub, only apps whose publisher is verified on Flathub
+BROWSER_KEY_DIR_DEFAULT=/usr/share/liberalis-welcome/browser-keys
+FLATHUB_REPOFILE=/usr/share/liberalis/flathub.flatpakrepo
+# Single quotes on purpose: $basearch is a dnf variable, written literally.
+# shellcheck disable=SC2016
+browser_info() {
+    B_LABEL=""; B_KIND=""; B_PKG=""; B_REPOID=""; B_REPOFILE=""
+    B_BASEURL=""; B_GPGURL=""; B_KEY=""; B_FPR=""
+    case "$1" in
+        browser-firefox)  B_LABEL="Firefox";  B_KIND=fedora; B_PKG=firefox ;;
+        browser-chromium) B_LABEL="Chromium"; B_KIND=fedora; B_PKG=chromium ;;
+        browser-falkon)   B_LABEL="Falkon";   B_KIND=fedora; B_PKG=falkon ;;
+        browser-tor)      B_LABEL="Tor Browser (launcher)"; B_KIND=fedora; B_PKG=torbrowser-launcher ;;
+        browser-chrome)
+            B_LABEL="Google Chrome"; B_KIND=vendor; B_PKG=google-chrome-stable
+            B_REPOID=google-chrome; B_REPOFILE=/etc/yum.repos.d/google-chrome.repo
+            B_BASEURL='https://dl.google.com/linux/chrome/rpm/stable/x86_64'
+            B_GPGURL='https://dl.google.com/linux/linux_signing_key.pub'
+            B_KEY=google-chrome.pub; B_FPR=EB4C1BFD4F042F6DDDCCEC917721F63BD38B4796 ;;
+        browser-edge)
+            B_LABEL="Microsoft Edge"; B_KIND=vendor; B_PKG=microsoft-edge-stable
+            B_REPOID=microsoft-edge; B_REPOFILE=/etc/yum.repos.d/microsoft-edge.repo
+            B_BASEURL='https://packages.microsoft.com/yumrepos/edge'
+            B_GPGURL='https://packages.microsoft.com/keys/microsoft.asc'
+            B_KEY=microsoft.asc; B_FPR=BC528686B50D79E339D3721CEB3E94ADBE1229CF ;;
+        browser-vivaldi)
+            B_LABEL="Vivaldi"; B_KIND=vendor; B_PKG=vivaldi-stable
+            B_REPOID=vivaldi; B_REPOFILE=/etc/yum.repos.d/vivaldi.repo
+            B_BASEURL='https://repo.vivaldi.com/archive/rpm/$basearch'
+            B_GPGURL='https://repo.vivaldi.com/archive/linux_signing_key.pub'
+            B_KEY=vivaldi.pub; B_FPR=8D1FA52AEF58A09D889DD4221256C34716BD9233 ;;
+        browser-opera)
+            B_LABEL="Opera"; B_KIND=vendor; B_PKG=opera-stable
+            B_REPOID=opera; B_REPOFILE=/etc/yum.repos.d/opera.repo
+            B_BASEURL='https://rpm.opera.com/rpm'
+            B_GPGURL='https://rpm.opera.com/rpmrepo.key'
+            B_KEY=opera.asc; B_FPR=6C86BE214648376680CA957B11EE8C00B693A745 ;;
+        browser-brave)
+            B_LABEL="Brave"; B_KIND=vendor; B_PKG=brave-browser
+            B_REPOID=brave-browser; B_REPOFILE=/etc/yum.repos.d/brave-browser.repo
+            B_BASEURL='https://brave-browser-rpm-release.s3.brave.com/$basearch'
+            B_GPGURL='https://brave-browser-rpm-release.s3.brave.com/brave-core.asc'
+            B_KEY=brave-core.asc; B_FPR=DBF1A116C220B8C7164F98230686B78420038257 ;;
+        browser-mullvad)
+            B_LABEL="Mullvad Browser"; B_KIND=vendor; B_PKG=mullvad-browser
+            B_REPOID=mullvad-stable; B_REPOFILE=/etc/yum.repos.d/mullvad.repo
+            B_BASEURL='https://repository.mullvad.net/rpm/stable/$basearch'
+            B_GPGURL='https://repository.mullvad.net/rpm/mullvad-keyring.asc'
+            B_KEY=mullvad.asc; B_FPR=A1198702FC3E0A09A9AE5B75D5A1D4F266DE8DDF ;;
+        browser-waterfox)  B_LABEL="Waterfox";  B_KIND=flathub; B_PKG=net.waterfox.waterfox ;;
+        browser-librewolf) B_LABEL="LibreWolf"; B_KIND=flathub; B_PKG=io.gitlab.librewolf-community ;;
+        browser-zen)       B_LABEL="Zen Browser"; B_KIND=flathub; B_PKG=app.zen_browser.zen ;;
+        browser-floorp)    B_LABEL="Floorp";    B_KIND=flathub; B_PKG=one.ablaze.floorp ;;
+        browser-ungoogled) B_LABEL="ungoogled-chromium"; B_KIND=flathub; B_PKG=io.github.ungoogled_software.ungoogled_chromium ;;
+        *) return 1 ;;
+    esac
+}
+
+write_vendor_repo() {
+    # google-chrome.repo: Fedora ships a disabled one in /usr/share/dnf5/repos.d;
+    # dnf5 lets a same-named file in /etc/yum.repos.d replace it (no duplicate id).
+    # Uses the vendor's own repo id and file name, so the browser's own
+    # post-install script (Chrome, Edge, Vivaldi, Opera add one) sees it and
+    # does not add a duplicate.
+    if [ -e "$B_REPOFILE" ]; then
+        say "STATUS $B_REPOFILE already exists; using it"
+        return 0
+    fi
+    if [ "$DRY_RUN" -eq 1 ]; then
+        say "STATUS Would write $B_REPOFILE ([$B_REPOID] $B_BASEURL, gpgcheck=1)"
+        return 0
+    fi
+    say "STATUS Adding the official $B_LABEL repository ($B_REPOFILE)"
+    cat > "$B_REPOFILE" <<EOF
+# Added by Liberalis Welcome (V1.1) for $B_LABEL. Official vendor repository.
+# Remove this file to stop updates from it.
+[$B_REPOID]
+name=$B_LABEL
+baseurl=$B_BASEURL
+enabled=1
+gpgcheck=1
+repo_gpgcheck=0
+gpgkey=$B_GPGURL
+EOF
+    chmod 0644 "$B_REPOFILE"
+}
+
+ensure_flathub() {
+    if [ "$DRY_RUN" -eq 1 ]; then
+        say "STATUS Would make sure the Flathub remote exists (system)"
+        return 0
+    fi
+    command -v flatpak >/dev/null 2>&1 || { say "ERROR flatpak is not installed"; return 1; }
+    if flatpak remotes --system --columns=name 2>/dev/null | grep -qx flathub; then
+        return 0
+    fi
+    say "STATUS Adding the Flathub remote"
+    if [ -s "$FLATHUB_REPOFILE" ]; then
+        flatpak remote-add --system --if-not-exists flathub "$FLATHUB_REPOFILE"
+    else
+        flatpak remote-add --system --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+    fi
+}
+
+browser_installed() {
+    if [ "$DRY_RUN" -eq 1 ]; then
+        if is_fake_fail "$B_PKG"; then return 1; fi
+        return 0
+    fi
+    if [ "$B_KIND" = flathub ]; then
+        flatpak info --system "$B_PKG" >/dev/null 2>&1
+    else
+        pkg_installed "$B_PKG"
+    fi
+}
+
+BROWSERS_OK=()
+install_browser() {
+    local id=$1 rc=0
+    browser_info "$id" || return 1
+    say "STATUS --- Browser: $B_LABEL ($B_KIND) ---"
+    case "$B_KIND" in
+        fedora)
+            install_packages "$B_PKG" || rc=1
+            ;;
+        vendor)
+            local keydir=${LIBERALIS_WELCOME_BROWSER_KEY_DIR:-$BROWSER_KEY_DIR_DEFAULT}
+            if ! import_key "$keydir/$B_KEY" "$B_FPR" "$B_LABEL"; then
+                say "RESULT_FAIL browser:$id (signing key problem; nothing installed)"
+                return 1
+            fi
+            write_vendor_repo || rc=1
+            if [ "$rc" -eq 0 ]; then
+                install_packages "$B_PKG" || rc=1
+            fi
+            ;;
+        flathub)
+            if ensure_flathub; then
+                if [ "$DRY_RUN" -eq 1 ]; then
+                    if is_fake_fail "$B_PKG"; then
+                        say "ERROR (simulated) flatpak install $B_PKG failed"
+                        rc=1
+                    else
+                        say "STATUS Would run: flatpak install --system -y --noninteractive flathub $B_PKG"
+                    fi
+                else
+                    say "STATUS Installing $B_PKG from Flathub"
+                    flatpak install --system -y --noninteractive flathub "$B_PKG" || rc=1
+                fi
+            else
+                rc=1
+            fi
+            ;;
+    esac
+    if browser_installed; then
+        say "RESULT_OK browser:$id ($B_PKG)"
+        BROWSERS_OK+=("$id")
+    else
+        say "RESULT_FAIL browser:$id ($B_PKG)"
+        rc=1
+    fi
+    return $rc
+}
+
+remove_firefox() {
+    say "STATUS --- Remove Firefox ---"
+    local other=""
+    local b
+    for b in "${BROWSERS_OK[@]+"${BROWSERS_OK[@]}"}"; do
+        if [ "$b" != browser-firefox ]; then
+            other=$b
+        fi
+    done
+    if [ -z "$other" ]; then
+        say "STATUS No other browser installed successfully, so Firefox was kept"
+        say "RESULT_FAIL removed:firefox (kept)"
+        return 1
+    fi
+    if [ "$DRY_RUN" -eq 1 ]; then
+        say "STATUS Would run: dnf remove firefox (your ~/.mozilla profile is kept)"
+        say "RESULT_OK removed:firefox (dry-run)"
+        return 0
+    fi
+    if ! pkg_installed firefox; then
+        say "RESULT_OK removed:firefox (was not installed)"
+        return 0
+    fi
+    local dnf
+    dnf=$(dnf_cmd) || { say "ERROR dnf is not installed"; return 1; }
+    say "STATUS Removing Firefox (your ~/.mozilla profile is kept)"
+    if "$dnf" -y remove firefox; then
+        say "RESULT_OK removed:firefox"
+        return 0
+    fi
+    say "RESULT_FAIL removed:firefox"
+    return 1
+}
+
+# ---- V1.1: experimental OGC kernel (locked by default) ------------------------
+# See docs/ogc-kernel-plan.md. Open Gaming Collective publishes Fedora RPMs as
+# OCI artifacts on GHCR; there is no dnf repo, and the RPMs are not GPG- or
+# Secure-Boot-signed. We pin each RPM blob by sha256 digest (from manifest
+# sha256:a3275a75...ba86 = tag 7.3.4-ogc5.1-fc45, read 2026-11-15), so a
+# changed file is refused. The stock Fedora kernel stays installed AND default.
+# Locked until the G14 test in docs/ogc-kernel-plan.md section 6 passes:
+#   sudo mkdir -p /etc/liberalis/experimental
+#   sudo touch /etc/liberalis/experimental/ogc-kernel
+OGC_GATE_DEFAULT=/etc/liberalis/experimental/ogc-kernel
+OGC_EVR=7.3.4-ogc5.1.fc45
+OGC_KVER=${OGC_EVR}.x86_64
+OGC_REGISTRY_REPO=opengamingcollective/kernel-packages-fedora
+OGC_MANIFEST_DIGEST=sha256:a3275a7518e99b4b414d066c67422c77485b65f0011abe8392a2b918b847ba86
+# Only the installonly kernel set: never kernel-headers/tools/perf (same names
+# as Fedora's; they would replace stock userspace).
+OGC_LAYERS="kernel=sha256:a39e56700583a7aeaa4bc0aa56c2fd9605857db4d7dc45add0f54885a799bfdf
+kernel-core=sha256:819bf328a8c10261b354a3c9a72c84fb7197fb95af5ac99b6c70c5115573a9b3
+kernel-modules=sha256:3d42fb8774e16d209ba06c6e435585d3a04a080eb0fa5f27e435c75eb7b7e66c
+kernel-devel=sha256:2df369a0e8cc10a70207cbab8ff2f7c2bd9cee2c6dc35c53acae32f4fc2cac37
+kernel-devel-matched=sha256:d2e4c5e6bf7c63ea9720a8359a98331b3385561131b43d4430f1470a20666699"
+
+ogc_unlocked() {
+    [ -e "${LIBERALIS_WELCOME_OGC_GATE:-$OGC_GATE_DEFAULT}" ]
+}
+
+newest_stock_kernel() {
+    rpm -q kernel-core --qf '%{VERSION}-%{RELEASE}.%{ARCH}\n' 2>/dev/null \
+        | grep -v ogc | sort -V | tail -n 1
+}
+
+install_ogc_kernel() {
+    say "STATUS --- EXPERIMENTAL: OGC kernel $OGC_KVER ---"
+    say "STATUS Source: ghcr.io/$OGC_REGISTRY_REPO@$OGC_MANIFEST_DIGEST (tag 7.3.4-ogc5.1-fc45)"
+    if ! ogc_unlocked; then
+        say "STATUS The OGC kernel option is locked until it passes the G14 test (docs/ogc-kernel-plan.md)"
+        say "RESULT_FAIL ogc-kernel (locked)"
+        return 1
+    fi
+    local sb
+    sb=$(sb_state)
+    if [ "$sb" != disabled ]; then
+        say "STATUS Secure Boot is $sb. OGC kernels are not signed for Secure Boot and would not boot."
+        say "RESULT_FAIL ogc-kernel (needs Secure Boot off)"
+        return 1
+    fi
+    if [ "$DRY_RUN" -eq 1 ]; then
+        local entry
+        say "STATUS Would remember the current default kernel (grubby --default-kernel)"
+        while IFS= read -r entry; do
+            say "STATUS Would download ${entry%%=*}-$OGC_KVER.rpm from ghcr.io/$OGC_REGISTRY_REPO (blob ${entry#*=}) and check its sha256"
+        done <<<"$OGC_LAYERS"
+        say "STATUS Would run: dnf install --nogpgcheck <those 5 local RPMs>"
+        say "STATUS Would reset the default kernel to the stock one (grubby --set-default)"
+        say "STATUS Would run: akmods --force --kernels $OGC_KVER"
+        say "RESULT_OK ogc-kernel (dry-run)"
+        return 0
+    fi
+    local cmd
+    for cmd in grubby curl sha256sum python3; do
+        command -v "$cmd" >/dev/null 2>&1 || { say "RESULT_FAIL ogc-kernel ($cmd missing)"; return 1; }
+    done
+    local stock
+    stock=$(grubby --default-kernel 2>/dev/null || true)
+    case "$stock" in
+        ""|*ogc*)
+            local s
+            s=$(newest_stock_kernel)
+            [ -n "$s" ] && stock="/boot/vmlinuz-$s"
+            ;;
+    esac
+    if [ -z "$stock" ]; then
+        say "RESULT_FAIL ogc-kernel (could not find the stock default kernel)"
+        return 1
+    fi
+    say "STATUS Stock default kernel: $stock"
+    if pkg_installed "kernel-core-$OGC_EVR"; then
+        say "STATUS $OGC_KVER is already installed"
+    else
+        local work token entry name digest file files=()
+        work=$(mktemp -d /var/tmp/liberalis-ogc.XXXXXX)
+        token=$(curl -fsS --max-time 30 "https://ghcr.io/token?scope=repository:${OGC_REGISTRY_REPO}:pull" \
+            | python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])' 2>/dev/null || true)
+        if [ -z "$token" ]; then
+            rm -rf "$work"
+            say "ERROR_NETWORK Could not reach ghcr.io"
+            say "RESULT_FAIL ogc-kernel (download)"
+            return 1
+        fi
+        while IFS= read -r entry; do
+            name=${entry%%=*}
+            digest=${entry#*=}
+            file="$work/$name-$OGC_KVER.rpm"
+            say "STATUS Downloading $name-$OGC_KVER.rpm"
+            if ! curl -fsSL --retry 3 --max-time 900 -H "Authorization: Bearer $token" \
+                -o "$file" "https://ghcr.io/v2/${OGC_REGISTRY_REPO}/blobs/${digest}"; then
+                rm -rf "$work"
+                say "RESULT_FAIL ogc-kernel (download of $name failed)"
+                return 1
+            fi
+            if ! printf '%s  %s\n' "${digest#sha256:}" "$file" | sha256sum -c --quiet -; then
+                rm -rf "$work"
+                say "ERROR $name-$OGC_KVER.rpm does not match its pinned sha256; refusing"
+                say "RESULT_FAIL ogc-kernel (checksum)"
+                return 1
+            fi
+            files+=("$file")
+        done <<<"$OGC_LAYERS"
+        local dnf
+        dnf=$(dnf_cmd) || { rm -rf "$work"; say "ERROR dnf is not installed"; return 1; }
+        say "STATUS Installing the OGC kernel next to the stock kernel"
+        # --nogpgcheck: OGC does not GPG-sign RPMs; integrity is the pinned sha256 above.
+        if ! "$dnf" -y --nogpgcheck install "${files[@]}"; then
+            rm -rf "$work"
+            say "RESULT_FAIL ogc-kernel (dnf install)"
+            return 1
+        fi
+        rm -rf "$work"
+    fi
+    # OGC's kernel-core %posttrans makes itself the default; undo that.
+    grubby --set-default="$stock" || true
+    local now
+    now=$(grubby --default-kernel 2>/dev/null || true)
+    if [ "$now" != "$stock" ]; then
+        say "ERROR Default kernel is $now, expected $stock. Run: sudo grubby --set-default=$stock"
+        say "RESULT_FAIL ogc-kernel (default kernel not restored)"
+        return 1
+    fi
+    say "STATUS Default kernel is still the stock one: $now"
+    if command -v akmods >/dev/null 2>&1; then
+        say "STATUS Building kernel modules (NVIDIA, ryzen_smu, ...) for $OGC_KVER; this can take a few minutes"
+        akmods --force --kernels "$OGC_KVER" || say "STATUS Warning: akmods reported a problem; do not boot the OGC kernel until it is fixed"
+    fi
+    say "RESULT_OK ogc-kernel ($OGC_KVER is in the boot menu; the stock kernel stays the default)"
+    return 0
+}
+
+# ---- V1.1: disabled dGPU (ASUS) ----------------------------------------------
+# ASUS laptops can power the dGPU off in firmware (Armoury Crate / asusctl /
+# a previous OS). Then it is not on the PCI bus and the NVIDIA option hides.
+sysfs_root() { printf '%s' "${LIBERALIS_WELCOME_SYSFS_ROOT:-}"; }
+dgpu_disable_path() {
+    local r p
+    r=$(sysfs_root)
+    for p in /sys/class/firmware-attributes/asus-armoury/attributes/dgpu_disable/current_value \
+             /sys/devices/platform/asus-nb-wmi/dgpu_disable; do
+        if [ -e "$r$p" ]; then
+            printf '%s' "$r$p"
+            return 0
+        fi
+    done
+    return 1
+}
+dgpu_disabled_state() {
+    local p v
+    p=$(dgpu_disable_path) || { printf '%s' unsupported; return; }
+    v=$(tr -d '[:space:]' < "$p" 2>/dev/null || true)
+    case "$v" in
+        1) printf '%s' disabled ;;
+        0) printf '%s' enabled ;;
+        *) printf '%s' unknown ;;
+    esac
+}
+wake_dgpu() {
+    local p state r
+    state=$(dgpu_disabled_state)
+    say "STATUS dGPU firmware switch: $state"
+    case "$state" in
+        unsupported)
+            say "RESULT_FAIL dgpu:wake (no ASUS dgpu_disable switch on this machine)"
+            return 1 ;;
+        enabled)
+            say "STATUS The dGPU is already enabled in firmware"
+            ;;
+        *)
+            p=$(dgpu_disable_path)
+            if [ "$DRY_RUN" -eq 1 ] && [ -z "$(sysfs_root)" ]; then
+                say "STATUS Would write 0 to $p"
+            else
+                say "STATUS Writing 0 to $p"
+                if ! printf '0\n' > "$p"; then
+                    say "RESULT_FAIL dgpu:wake (could not write $p)"
+                    return 1
+                fi
+            fi
+            ;;
+    esac
+    r=$(sysfs_root)
+    if [ "$DRY_RUN" -eq 1 ] && [ -z "$r" ]; then
+        say "STATUS Would write 1 to /sys/bus/pci/rescan"
+        say "RESULT_OK dgpu:wake (dry-run)"
+        return 0
+    fi
+    sleep "${LIBERALIS_WELCOME_DGPU_SETTLE:-2}"
+    say "STATUS Rescanning the PCI bus"
+    mkdir -p "$r/sys/bus/pci" 2>/dev/null || true
+    printf '1\n' > "$r/sys/bus/pci/rescan" || true
+    sleep "${LIBERALIS_WELCOME_DGPU_SETTLE:-2}"
+    if [ -z "$r" ] && ! has_nvidia_gpu; then
+        say "STATUS The firmware switch is off now, but no NVIDIA GPU appeared yet. A reboot usually finishes it."
+        say "RESULT_PARTIAL dgpu:wake (reboot needed)"
+        return 3
+    fi
+    say "RESULT_OK dgpu:wake"
+    return 0
+}
+
+# ---- V1.1: hostname -----------------------------------------------------------
+valid_hostname() {
+    # One RFC 1123 label: a-z, 0-9, '-', 1..63 chars, no leading/trailing '-'.
+    printf '%s' "$1" | grep -Eq '^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$'
+}
+set_hostname() {
+    local name=$1
+    if ! valid_hostname "$name"; then
+        say "ERROR Rejected hostname: use 1-63 lowercase letters, digits or '-' (not at the start or end)"
+        return 4
+    fi
+    if [ "$DRY_RUN" -eq 1 ]; then
+        say "STATUS Would run: hostnamectl set-hostname $name"
+        say "RESULT_OK hostname:$name (dry-run)"
+        return 0
+    fi
+    if hostnamectl set-hostname "$name"; then
+        say "RESULT_OK hostname:$name"
+        return 0
+    fi
+    say "RESULT_FAIL hostname:$name"
+    return 3
+}
+
+# ---- V1.1: system update ------------------------------------------------------
+system_upgrade() {
+    local dnf rc=0
+    if [ "$DRY_RUN" -eq 0 ]; then
+        say "STATUS Checking network (https://mirrors.fedoraproject.org/)"
+        if ! check_network "https://mirrors.fedoraproject.org/"; then
+            say "ERROR_NETWORK Could not reach the update mirrors"
+            return 2
+        fi
+    fi
+    if [ -f /etc/snapper/configs/root ] && command -v snapper >/dev/null 2>&1; then
+        if [ -f /etc/dnf/libdnf5-plugins/actions.d/snapper.actions ]; then
+            say "STATUS Snapshots are on: dnf takes a before/after snapshot automatically"
+        elif [ "$DRY_RUN" -eq 1 ]; then
+            say "STATUS Would take a snapper snapshot before updating"
+        else
+            say "STATUS Taking a snapshot before updating"
+            snapper -c root create -c number -d "before Liberalis Welcome update" || say "STATUS Warning: snapshot failed; updating anyway"
+        fi
+    fi
+    if [ "$DRY_RUN" -eq 1 ]; then
+        say "STATUS Would run: dnf upgrade --refresh -y"
+        say "RESULT_OK upgrade (dry-run)"
+        return 0
+    fi
+    dnf=$(dnf_cmd) || { say "ERROR dnf is not installed"; return 3; }
+    say "STATUS Running: $dnf upgrade --refresh -y (this can take a while)"
+    if "$dnf" -y upgrade --refresh; then
+        say "RESULT_OK upgrade"
+    else
+        say "RESULT_FAIL upgrade"
+        rc=3
+    fi
+    local newest running
+    newest=$(rpm -q kernel-core --last 2>/dev/null | head -n 1 | awk '{print $1}' | sed 's/^kernel-core-//')
+    running=$(uname -r)
+    if [ -n "$newest" ] && [ "$newest" != "$running" ]; then
+        say "STATUS A new kernel ($newest) was installed; you are running $running"
+        say "REBOOT_RECOMMENDED"
+    fi
+    return $rc
+}
+
+# ---- V1.1: undervolt verify / boot previous kernel ----------------------------
+verify_undervolt() {
+    if [ "$DRY_RUN" -eq 1 ]; then
+        say "STATUS Would run: $UNDERVOLT_CLI verify"
+        return 0
+    fi
+    "$UNDERVOLT_CLI" verify
+}
+KERNEL_CLI=${LIBERALIS_WELCOME_KERNEL_CLI:-/usr/bin/liberalis-kernel}
+boot_previous_kernel() {
+    if [ "$DRY_RUN" -eq 1 ]; then
+        say "STATUS Would run: $KERNEL_CLI boot-previous --once"
+        return 0
+    fi
+    "$KERNEL_CLI" boot-previous --once
+}
+
+# ---- argv ------------------------------------------------------------------
+DRY_RUN=0
+if [ "${1:-}" = "--dry-run" ]; then
+    DRY_RUN=1
+    shift
+fi
+
+ACTION=${1:-}
+if [ -n "$ACTION" ]; then
+    shift
+fi
+
+need_root() {
+    if [ "$DRY_RUN" -eq 0 ] && [ "$(id -u)" -ne 0 ]; then
+        say "ERROR This helper must be run as root (via pkexec)."
+        exit 4
+    fi
+}
+
+case "$ACTION" in
+    status)
+        say "STATUS dry-run=$DRY_RUN"
+        say "STATUS allowed-ids=$ALLOWED_IDS"
+        if command -v rpm >/dev/null 2>&1 && rpm -q terra-release >/dev/null 2>&1; then
+            say "STATUS terra-release=installed"
+        else
+            say "STATUS terra-release=absent"
+        fi
+        if command -v rpm >/dev/null 2>&1 && rpm -q rpmfusion-free-release >/dev/null 2>&1; then
+            say "STATUS rpmfusion-free-release=installed"
+        else
+            say "STATUS rpmfusion-free-release=absent"
+        fi
+        if command -v rpm >/dev/null 2>&1 && rpm -q rpmfusion-nonfree-release >/dev/null 2>&1; then
+            say "STATUS rpmfusion-nonfree-release=installed"
+        else
+            say "STATUS rpmfusion-nonfree-release=absent"
+        fi
+        say "STATUS secure-boot=$(sb_state)"
+        if has_nvidia_gpu; then say "STATUS nvidia-gpu=yes"; else say "STATUS nvidia-gpu=no"; fi
+        if has_amd_gpu; then say "STATUS amd-gpu=yes"; else say "STATUS amd-gpu=no"; fi
+        if has_intel_gpu; then say "STATUS intel-gpu=yes"; else say "STATUS intel-gpu=no"; fi
+        say "STATUS dgpu-firmware=$(dgpu_disabled_state)"
+        say "STATUS root-fstype=$(root_fstype)"
+        say "STATUS power-manager=$(current_power_manager)"
+        say "STATUS bluetooth-boot=$(current_bluetooth_boot)"
+        say "STATUS dgpu-cutoff=$(current_dgpu_cutoff)"
+        if ogc_unlocked; then say "STATUS ogc-kernel=unlocked"; else say "STATUS ogc-kernel=locked"; fi
+        say "DONE"
+        exit 0
+        ;;
+    dgpu-status)
+        say "STATUS dgpu-firmware=$(dgpu_disabled_state)"
+        say "DONE"
+        exit 0
+        ;;
+    set-hostname)
+        if [ "$#" -ne 1 ]; then
+            say "ERROR set-hostname takes exactly one name"
+            exit 4
+        fi
+        if ! valid_hostname "$1"; then
+            set_hostname "$1" || true
+            exit 4
+        fi
+        need_root
+        start_log hostname "$1"
+        rc=0
+        set_hostname "$1" || rc=$?
+        say "DONE"
+        exit "$rc"
+        ;;
+    upgrade|wake-dgpu|verify-undervolt|boot-previous-kernel)
+        if [ "$#" -ne 0 ]; then
+            say "ERROR $ACTION takes no arguments"
+            exit 4
+        fi
+        if [ "$ACTION" = wake-dgpu ] && [ -n "$(sysfs_root)" ]; then
+            : # test tree: no root needed
+        else
+            need_root
+        fi
+        start_log "$ACTION"
+        rc=0
+        case "$ACTION" in
+            upgrade)              system_upgrade || rc=$? ;;
+            wake-dgpu)            wake_dgpu || rc=$? ;;
+            verify-undervolt)     verify_undervolt || rc=3 ;;
+            boot-previous-kernel) boot_previous_kernel || rc=3 ;;
+        esac
+        say "DONE"
+        exit "$rc"
+        ;;
+    install)
+        ;;
+    ""|-h|--help)
+        usage
+        exit 4
+        ;;
+    *)
+        say "ERROR Unknown action. Expected one of: install status upgrade set-hostname wake-dgpu dgpu-status verify-undervolt boot-previous-kernel."
+        usage
+        exit 4
+        ;;
+esac
+
+IDS=()
+SEEN=" "
+for raw in "$@"; do
+    case "$raw" in
+        *[!a-z0-9-]*|"")
+            say "ERROR Rejected ID (not in whitelist form): $raw"
+            exit 4
+            ;;
+    esac
+    if ! is_allowed_id "$raw"; then
+        say "ERROR Rejected unknown ID: $raw"
+        say "ERROR Allowed IDs: $ALLOWED_IDS"
+        exit 4
+    fi
+    case "$SEEN" in
+        *" $raw "*) continue ;;
+    esac
+    SEEN="$SEEN$raw "
+    IDS+=("$raw")
+done
+
+if [ "${#IDS[@]}" -eq 0 ]; then
+    say "STATUS No add-ons selected; Terra and RPM Fusion will not be enabled."
+    say "DONE"
+    exit 0
+fi
+
+PKGS=()
+SVCS=()
+WANT_MULTIMEDIA=0
+WANT_NVIDIA=0
+NVIDIA_BRANCH=current
+WANT_SNAPSHOTS=0
+WANT_STEAM=0
+WANT_UNDERVOLT=""
+WANT_TERRA=0
+WANT_POWER=""
+WANT_ASUSCTL_PKG=0
+WANT_AURA=0
+WANT_LIBREOFFICE=0
+WANT_REMOVE_FIREFOX=0
+WANT_OGC=0
+WANT_BT_BOOT=""
+WANT_DGPU_CUTOFF=""
+BROWSER_SEL=()
+
+# Exactly one power manager per run.
+if is_in power-asusctl "${IDS[@]}" && is_in power-tuned-ppd "${IDS[@]}"; then
+    say "ERROR power-asusctl and power-tuned-ppd are mutually exclusive"
+    exit 4
+fi
+# One Bluetooth-at-boot choice per run.
+if is_in bluetooth-boot-on "${IDS[@]}" && is_in bluetooth-boot-off "${IDS[@]}"; then
+    say "ERROR bluetooth-boot-on and bluetooth-boot-off are mutually exclusive"
+    exit 4
+fi
+if is_in dgpu-cutoff-on "${IDS[@]}" && is_in dgpu-cutoff-off "${IDS[@]}"; then
+    say "ERROR dgpu-cutoff-on and dgpu-cutoff-off are mutually exclusive"
+    exit 4
+fi
+# One undervolt choice per run.
+n_uv=0
+for _id in "${IDS[@]}"; do
+    case "$_id" in undervolt-*) n_uv=$((n_uv + 1)) ;; esac
+done
+if [ "$n_uv" -gt 1 ]; then
+    say "ERROR Only one undervolt option (undervolt-5, -10, -15 or -reset) may be given"
+    exit 4
+fi
+# remove-firefox only makes sense with another browser, and not with Firefox.
+if is_in remove-firefox "${IDS[@]}"; then
+    if is_in browser-firefox "${IDS[@]}"; then
+        say "ERROR remove-firefox cannot be combined with browser-firefox"
+        exit 4
+    fi
+    n_other=0
+    for _id in "${IDS[@]}"; do
+        case "$_id" in browser-*) n_other=$((n_other + 1)) ;; esac
+    done
+    if [ "$n_other" -eq 0 ]; then
+        say "ERROR remove-firefox needs another browser- option in the same run"
+        exit 4
+    fi
+fi
+# asusctl as power manager (or for Aura colours) needs asusctl itself. If it is
+# not installed and was not selected, add it (the UI ticks the ASUS tools card
+# for the same reason).
+if { is_in power-asusctl "${IDS[@]}" || is_in aura-magenta "${IDS[@]}"; } \
+    && ! is_in asusctl "${IDS[@]}" && ! asusctl_present; then
+    say "STATUS This choice needs asusctl; adding the asusctl add-on"
+    IDS+=(asusctl)
+fi
+if is_in asusctl "${IDS[@]}"; then
+    WANT_ASUSCTL_PKG=1
+fi
+
+for id in "${IDS[@]}"; do
+    append_for_id "$id"
+    # shellcheck disable=SC2086
+    if is_in "$id" $TERRA_IDS; then
+        WANT_TERRA=1
+    fi
+done
+
+uniq_copy() {
+    local -n _src=$1
+    local -n _dst=$2
+    local item seen=" "
+    _dst=()
+    for item in "${_src[@]+"${_src[@]}"}"; do
+        case "$seen" in
+            *" $item "*) continue ;;
+        esac
+        seen="$seen$item "
+        _dst+=("$item")
+    done
+}
+PKGS_U=(); uniq_copy PKGS PKGS_U
+SVCS_U=(); uniq_copy SVCS SVCS_U
+
+if [ "$DRY_RUN" -eq 0 ] && [ "$(id -u)" -ne 0 ]; then
+    say "ERROR This helper must be run as root (via pkexec)."
+    exit 4
+fi
+start_log install "${IDS[@]}"
+
+say "STATUS Selected IDs: ${IDS[*]}"
+if [ "${#PKGS_U[@]}" -gt 0 ]; then
+    say "STATUS Terra packages: ${PKGS_U[*]} (one option at a time)"
+fi
+if [ "${#SVCS_U[@]}" -gt 0 ]; then
+    say "STATUS Services: ${SVCS_U[*]}"
+fi
+
+RELEASEVER=$(fedora_releasever)
+TERRA_URL="https://repos.fyralabs.com/terra${RELEASEVER}/"
+RF_URL="https://download1.rpmfusion.org/"
+say "STATUS Package release ${RELEASEVER}"
+
+if [ "$DRY_RUN" -eq 0 ]; then
+    if [ -n "$WANT_UNDERVOLT" ] && [ "$WANT_UNDERVOLT" != "reset" ]; then
+        say "STATUS Checking network ($COPR_RYZENADJ_URL)"
+        if ! check_network "$COPR_RYZENADJ_URL"; then
+            say "ERROR_NETWORK Could not reach $COPR_RYZENADJ_URL"
+            say "DONE"
+            exit 2
+        fi
+    fi
+    if [ "$WANT_TERRA" -eq 1 ]; then
+        say "STATUS Checking network ($TERRA_URL)"
+        if ! check_network "$TERRA_URL"; then
+            say "ERROR_NETWORK Could not reach $TERRA_URL"
+            say "DONE"
+            exit 2
+        fi
+    fi
+    if [ "$WANT_MULTIMEDIA" -eq 1 ] || [ "$WANT_NVIDIA" -eq 1 ] || [ "$WANT_STEAM" -eq 1 ]; then
+        say "STATUS Checking network ($RF_URL)"
+        if ! check_network "$RF_URL"; then
+            say "ERROR_NETWORK Could not reach $RF_URL"
+            say "DONE"
+            exit 2
+        fi
+    fi
+fi
+
+FAILED=0
+
+if [ "$WANT_TERRA" -eq 1 ]; then
+    terra_key=${LIBERALIS_WELCOME_TERRA_KEY:-$TERRA_KEY_DEFAULT}
+    import_key "$terra_key" "$TERRA_FPR" Terra || true
+    if ! install_terra_release "$RELEASEVER"; then
+        say "RESULT_FAIL package:terra-release"
+        FAILED=1
+    else
+        # V1.1: one dnf transaction per option (see terra_install_one).
+        for id in "${IDS[@]}"; do
+            if ! terra_install_one "$id"; then
+                FAILED=1
+            fi
+        done
+    fi
+fi
+
+# Power manager switch runs after the Terra step so a fresh asusctl install is
+# in place first. If asusctl failed to install, set_power_manager_asusctl
+# refuses and leaves tuned-ppd in charge.
+if [ "$WANT_POWER" = "asusctl" ]; then
+    if ! set_power_manager_asusctl; then
+        FAILED=1
+    fi
+elif [ "$WANT_POWER" = "tuned-ppd" ]; then
+    if ! set_power_manager_tuned_ppd; then
+        FAILED=1
+    fi
+fi
+
+if [ "$WANT_AURA" -eq 1 ]; then
+    set_aura_magenta || FAILED=1
+fi
+
+if [ -n "$WANT_BT_BOOT" ]; then
+    set_bluetooth_boot "$WANT_BT_BOOT" || FAILED=1
+fi
+
+if [ -n "$WANT_DGPU_CUTOFF" ]; then
+    set_dgpu_cutoff "$WANT_DGPU_CUTOFF" || FAILED=1
+fi
+
+if [ "$WANT_MULTIMEDIA" -eq 1 ] || [ "$WANT_NVIDIA" -eq 1 ] || [ "$WANT_STEAM" -eq 1 ]; then
+    rf_free=${LIBERALIS_WELCOME_RF_FREE_KEY:-$RF_FREE_KEY_DEFAULT}
+    rf_nonfree=${LIBERALIS_WELCOME_RF_NONFREE_KEY:-$RF_NONFREE_KEY_DEFAULT}
+    import_key "$rf_free" "$RF_FREE_FPR" "RPM Fusion free" || true
+    import_key "$rf_nonfree" "$RF_NONFREE_FPR" "RPM Fusion nonfree" || true
+    if ! install_rpmfusion_release "$RELEASEVER"; then
+        say "RESULT_FAIL package:rpmfusion-release"
+        FAILED=1
+    fi
+fi
+
+if [ "$WANT_MULTIMEDIA" -eq 1 ]; then
+    # Still try multimedia even if a Terra option failed, but not if RPM Fusion itself failed.
+    if command -v rpm >/dev/null 2>&1 && rpm -q rpmfusion-free-release >/dev/null 2>&1 || [ "$DRY_RUN" -eq 1 ]; then
+        if ! install_multimedia; then
+            FAILED=1
+        fi
+    else
+        say "RESULT_FAIL multimedia (RPM Fusion not available)"
+        FAILED=1
+    fi
+fi
+
+if [ "$WANT_NVIDIA" -eq 1 ]; then
+    if [ "$DRY_RUN" -eq 1 ] || (command -v rpm >/dev/null 2>&1 && rpm -q rpmfusion-nonfree-release >/dev/null 2>&1); then
+        if ! install_nvidia; then
+            FAILED=1
+        fi
+    else
+        say "RESULT_FAIL nvidia (RPM Fusion nonfree not available)"
+        FAILED=1
+    fi
+fi
+
+# Steam last among the RPM Fusion steps so it can add the 32-bit NVIDIA libs
+# and i686 Mesa freeworld packages for whatever was installed above.
+if [ "$WANT_STEAM" -eq 1 ]; then
+    if [ "$DRY_RUN" -eq 1 ] || (command -v rpm >/dev/null 2>&1 && rpm -q rpmfusion-nonfree-release >/dev/null 2>&1); then
+        if ! install_steam; then
+            FAILED=1
+        fi
+    else
+        say "RESULT_FAIL steam (RPM Fusion nonfree not available)"
+        FAILED=1
+    fi
+fi
+
+if [ -n "$WANT_UNDERVOLT" ]; then
+    if [ "$WANT_UNDERVOLT" = "reset" ] || [ "$DRY_RUN" -eq 1 ] || pkg_installed terra-release; then
+        if ! install_undervolt "$WANT_UNDERVOLT"; then
+            FAILED=1
+        fi
+    else
+        say "RESULT_FAIL undervolt (Terra not available for ryzen_smu)"
+        FAILED=1
+    fi
+fi
+
+if [ "$WANT_LIBREOFFICE" -eq 1 ]; then
+    install_libreoffice || FAILED=1
+fi
+
+for id in "${BROWSER_SEL[@]+"${BROWSER_SEL[@]}"}"; do
+    install_browser "$id" || FAILED=1
+done
+if [ "$WANT_REMOVE_FIREFOX" -eq 1 ]; then
+    remove_firefox || FAILED=1
+fi
+
+if [ "$WANT_SNAPSHOTS" -eq 1 ]; then
+    if ! install_snapshots; then
+        FAILED=1
+    fi
+fi
+
+# Experimental kernel last: everything else is already in place for akmods.
+if [ "$WANT_OGC" -eq 1 ]; then
+    install_ogc_kernel || FAILED=1
+fi
+
+if [ "$FAILED" -ne 0 ]; then
+    say "RESULT_PARTIAL One or more steps failed; the others finished. See the log."
+    say "DONE"
+    exit 3
+fi
+
+say "DONE"
+exit 0
