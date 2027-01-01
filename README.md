@@ -76,7 +76,6 @@ LiberalisOS is pre-release software provided as is, without warranty. Power, GPU
 
 ## Contact
 
-- X: [@LiberalisOS](https://x.com/LiberalisOS)
 - Email: hello@liberalislinux.org
 
 ## License
