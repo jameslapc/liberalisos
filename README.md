@@ -83,4 +83,4 @@ LiberalisOS is pre-release software provided as is, without warranty. Power, GPU
 
 LiberalisOS is free software under the GNU General Public License, version 3 or (at your option) any later version (GPL-3.0-or-later); see LICENSE. This covers the source and the artwork. The Exo 2 font is under the SIL Open Font License 1.1 (branding/src/OFL.txt). Files copied from Fedora keep their original license (fedora-kickstarts-f43/COPYING, kiwi/COPYING, lorax-templates/PROVENANCE.md).
 
-Copyright (C) 2026 jameslapc
+Copyright (C) 2026-2027 jameslapc

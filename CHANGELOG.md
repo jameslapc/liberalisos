@@ -20,7 +20,7 @@ changelogs are kept as `CHANGELOG-V1.x.md`.
   screen, the Plymouth watermark, the GRUB background, the installer header
   logo and the About logo.
 - License: LiberalisOS source and artwork are GPL-3.0-or-later
-  (`Copyright (C) 2026 jameslapc`). LICENSE holds the full GPL-3 text; the
+  (`Copyright (C) 2026-2027 jameslapc`). LICENSE holds the full GPL-3 text; the
   package specs, README and artwork metadata say GPL-3.0-or-later.
   Third-party files keep their own licenses.
 - Folded the G14 hotfix bundles made after V1.2.6 into the source. Images
