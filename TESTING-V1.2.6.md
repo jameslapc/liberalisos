@@ -68,10 +68,17 @@ GPU back within a few seconds.
 - On AC: suspend, resume, check `nvidia-smi -L`.
 - Suspend on battery, plug in while asleep, then resume: the GPU should be
   back within about 30 s.
-- 1.2.6.4 unplug-while-asleep, then a second sleep: battery, cutoff enabled,
-  GPU on. Sleep and wake. Within about 15 s close the lid again. Leave it
-  asleep for at least 5 minutes. Wake. Expect no `marker is still there`
-  warning, a fresh ~20 s wait, then a normal cut.
+- 1.2.6.4 second-sleep test: start on battery, cutoff enabled, GPU on.
+  Sleep and wake. Within about 15 s close the lid again. Leave it asleep
+  for at least 5 minutes. Wake. Expect no `marker is still there` warning,
+  a fresh ~20 s wait, then a normal cut.
+- 1.2.6.4 unplug-while-asleep. Save open work first: the old behaviour was
+  a hard hang.
+  1. Plugged in, cutoff enabled, GPU on, suspend.
+  2. Pull the charger while asleep and wait at least 5 minutes.
+  3. Wake. Expect a normal screen, then `resume-settle: deferring cut` and
+     `settled after Ns` lines, then a normal cut about 20 s after waking.
+  4. Run this at least three times (timing race).
 
 ## 6. If Liberalis Power says "Reboot recommended"
 
