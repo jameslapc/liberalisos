@@ -168,19 +168,24 @@ reboot.
 
 ## 12. Shutdown and boot on battery after a cut (sixth review)
 
-1. On battery, let the cut finish (`liberalis-dgpu-cutoff status` shows
+1. Before the test, `systemctl is-active liberalis-dgpu-pre-shutdown.service`
+   must say `active`. If it does not, stop.
+2. On battery, let the cut finish (`liberalis-dgpu-cutoff status` shows
    `dgpu_disable=1`), then shut down with the charger unplugged.
-2. Boot on battery. Expect the GPU to stay off (the cut runs again after the
+3. Boot on battery. Expect the GPU to stay off (the cut runs again after the
    desktop is up) and no "Reboot recommended":
 
    ```bash
-   journalctl -b -1 -t liberalis-dgpu-cutoff | grep -E "dgpu_disable=0|root port|fallback"
+   journalctl -b -1 -t liberalis-dgpu-cutoff -o short-precise
    liberalis-dgpu-cutoff status | grep -E "dgpu_disable|reboot"
    ```
 
-   The previous boot's shutdown lines should show `dgpu_disable=0` with no
-   "waking root port" line (the port is not woken at shutdown).
-3. Plug in, or shut down and boot on AC. Expect the GPU to be back:
+   The previous boot's shutdown lines should show, in order,
+   `pre-shutdown: persisting dgpu_disable=0 with wake`, the
+   `waking root port` line, then `pre-shutdown: dgpu_disable=0`. There
+   should be no later `writing dgpu_disable=0` from the late shutdown step.
+   The write takes about 7 s, not about 20 s, and nothing says `Timed out`.
+4. Plug in, or shut down and boot on AC. Expect the GPU to be back:
 
    ```bash
    ls /proc/driver/nvidia/gpus/                      # one 0000:64:00.0 directory
