@@ -97,6 +97,13 @@ STEP="$T/step"
 step() { printf '#!/bin/bash\n%s\n' "$1" >"$STEP"; chmod +x "$STEP"; }
 settle() { LIBERALIS_DGPU_TEST_SETTLE_STEP="$STEP" DG resume-settle 2>&1; }
 
+echo "== settle_clock uses CLOCK_MONOTONIC and does not read /proc/uptime"
+clock_body=$(sed -n '/^settle_clock() {/,/^}/p' "$CUT")
+echo "$clock_body" | grep -q 'CLOCK_MONOTONIC' \
+  && ! echo "$clock_body" | grep -q '/proc/uptime' \
+  && ok "settle_clock uses CLOCK_MONOTONIC and does not read /proc/uptime" \
+  || bad "settle_clock body: $clock_body"
+
 echo "== unit file and sleep hook"
 grep -qx 'ExecStart=/usr/libexec/liberalis/liberalis-dgpu-cutoff resume-settle' "$UNIT" \
   && grep -qx 'Type=oneshot' "$UNIT" && ! grep -q '^\[Install\]' "$UNIT" \
